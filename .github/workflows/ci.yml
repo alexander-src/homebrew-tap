@@ -1,0 +1,48 @@
+name: Verify Formulas
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Check Ruby syntax
+        run: |
+          for f in Formula/*.rb; do
+            echo "Checking syntax: $f"
+            ruby -c "$f"
+          done
+      - name: Verify formula metadata, URLs, and SHA-256 checksums
+        run: |
+          python3 - <<'PY'
+          import glob, hashlib, re, sys, urllib.request
+
+          formulas = sorted(glob.glob("Formula/*.rb"))
+          if not formulas:
+              sys.exit("No formulas found in Formula/*.rb")
+
+          for path in formulas:
+              text = open(path, encoding="utf-8").read()
+              assert re.search(r"class\s+\w+\s+<\s+Formula", text), f"Missing Formula class in {path}"
+              assert re.search(r'desc\s+"[^"]+"', text), f"Missing desc in {path}"
+              assert re.search(r'homepage\s+"https://[^"]+"', text), f"Missing homepage in {path}"
+              assert re.search(r'license\s+"[^"]+"', text), f"Missing license in {path}"
+              assert re.search(r"test do", text), f"Missing test block in {path}"
+
+              pairs = re.findall(r'url\s+"(https://[^"]+)"\s*\n\s*sha256\s+"([0-9a-f]{64})"', text)
+              assert pairs, f"No url/sha256 pairs found in {path}"
+              for url, expected_sha in pairs:
+                  print(f"Verifying {path}: {url}")
+                  req = urllib.request.Request(url, headers={"User-Agent": "homebrew-tap-ci"})
+                  with urllib.request.urlopen(req, timeout=60) as resp:
+                      data = resp.read()
+                  got_sha = hashlib.sha256(data).hexdigest()
+                  if got_sha != expected_sha:
+                      sys.exit(f"SHA256 mismatch for {url}: got {got_sha}, expected {expected_sha}")
+                  print(f"  OK ({len(data)} bytes, sha256={got_sha[:12]}...)")
+          print(f"Verified {len(formulas)} formula(s) successfully.")
+          PY
