@@ -165,7 +165,7 @@ class TestValidateFormulas(unittest.TestCase):
 
     def test_valid_formula_using_on_arm_and_on_intel_blocks(self) -> None:
         content = f'''class Sample < Formula
-  desc "Sample CLI using on_arm and on_intel blocks"
+  desc "Compact CLI using on_arm and on_intel blocks"
   homepage "https://github.com/alexander-src/sample"
   version "1.2.3"
   license "MIT"
@@ -2013,6 +2013,185 @@ end
         self.assertEqual(rc2, 0)
         m_val2.assert_not_called()
         m_smoke2.assert_called_once_with(formula_dir="Formula")
+
+        with (
+            mock.patch.object(validate_formulas, "validate_tap", return_value=(4, 16)) as m_val3,
+            mock.patch.object(validate_formulas, "smoke_test_native", return_value=4) as m_smoke3,
+            redirect_stdout(io.StringIO()),
+        ):
+            rc3 = validate_formulas.main(["--check-readme", "--smoke-native"])
+        self.assertEqual(rc3, 0)
+        m_val3.assert_called_once_with(
+            formula_dir="Formula", readme_path="README.md", verify_sha=False
+        )
+        m_smoke3.assert_called_once_with(formula_dir="Formula")
+
+    def test_strict_desc_audit_rules(self) -> None:
+        # Exactly 80 characters, starts uppercase, no trailing period, no article, no formula name.
+        desc_80 = "Compact CLI utility for deterministic release checks across four target binaries"
+        self.assertEqual(len(desc_80), 80)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "demo-tool.rb")
+            pathlib.Path(path).write_text(make_valid_formula(desc=desc_80), encoding="utf-8")
+            self.assertEqual(validate_formulas.validate_formula(path), 4)
+
+        bad_cases = [
+            ("", r"desc must be non-empty"),
+            ("   ", r"desc must be non-empty"),
+            (" Compact CLI tool", r"leading or trailing whitespace"),
+            ("X" * 81, r"desc exceeds 80 chars"),
+            ("compact test CLI tool", r"desc must start with an uppercase letter"),
+            ("Compact test CLI tool.", r"desc should not end with a period"),
+            ("Compact test CLI tool!", r"desc should not end with an exclamation mark"),
+            ("A compact test CLI tool", r"desc should not start with an article"),
+            ("An automated test CLI tool", r"desc should not start with an article"),
+            ("The compact test CLI tool", r"desc should not start with an article"),
+            ("Demo-tool runner for CI", r"desc should not repeat formula name 'demo-tool'"),
+            ("Compact demo tool runner", r"desc should not repeat formula name 'demo-tool'"),
+            ("Runner for DEMO-TOOL releases", r"desc should not repeat formula name 'demo-tool'"),
+        ]
+        for bad_desc, pattern in bad_cases:
+            with self.subTest(bad_desc=bad_desc), tempfile.TemporaryDirectory() as tmp:
+                path = os.path.join(tmp, "demo-tool.rb")
+                pathlib.Path(path).write_text(
+                    make_valid_formula(desc=bad_desc), encoding="utf-8"
+                )
+                with self.assertRaisesRegex(AssertionError, pattern):
+                    validate_formulas.validate_formula(path)
+
+    def test_strict_spdx_license_and_semver_version_rules(self) -> None:
+        base = make_valid_formula(version="1.2.3")
+        for valid_lic in (
+            "MIT",
+            "Apache-2.0",
+            "MIT OR Apache-2.0",
+            "Apache-2.0 WITH LLVM-exception",
+            "(MIT OR Apache-2.0) AND BSD-3-Clause",
+        ):
+            with self.subTest(valid_lic=valid_lic), tempfile.TemporaryDirectory() as tmp:
+                path = os.path.join(tmp, "demo-tool.rb")
+                pathlib.Path(path).write_text(
+                    base.replace('license "MIT"', f'license "{valid_lic}"'),
+                    encoding="utf-8",
+                )
+                self.assertEqual(validate_formulas.validate_formula(path), 4)
+
+        for bad_lic in (
+            "mit",
+            "Apache 2.0",
+            "Not-A-License",
+            "MIT or Apache-2.0",
+            "MIT WITH Unknown-exception",
+            "(MIT",
+            "MIT AND",
+        ):
+            with self.subTest(bad_lic=bad_lic), tempfile.TemporaryDirectory() as tmp:
+                path = os.path.join(tmp, "demo-tool.rb")
+                pathlib.Path(path).write_text(
+                    base.replace('license "MIT"', f'license "{bad_lic}"'),
+                    encoding="utf-8",
+                )
+                with self.assertRaisesRegex(AssertionError, r"invalid SPDX license"):
+                    validate_formulas.validate_formula(path)
+
+        for valid_ver in ("0.2.0", "1.2.3-rc.1", "2.0.0+build.1"):
+            with self.subTest(valid_ver=valid_ver), tempfile.TemporaryDirectory() as tmp:
+                path = os.path.join(tmp, "demo-tool.rb")
+                pathlib.Path(path).write_text(
+                    make_valid_formula(version=valid_ver), encoding="utf-8"
+                )
+                self.assertEqual(validate_formulas.validate_formula(path), 4)
+
+        for bad_ver in ("v0.2.0", "0.2", "01.2.3", "not-semver", ""):
+            with self.subTest(bad_ver=bad_ver), tempfile.TemporaryDirectory() as tmp:
+                path = os.path.join(tmp, "demo-tool.rb")
+                broken = base.replace('version "1.2.3"', f'version "{bad_ver}"')
+                pathlib.Path(path).write_text(broken, encoding="utf-8")
+                with self.assertRaisesRegex(AssertionError, r"version must be valid SemVer"):
+                    validate_formulas.validate_formula(path)
+
+    def test_rejects_mismatched_url_tag_and_filename_versions(self) -> None:
+        base = make_valid_formula(version="0.2.0")
+
+        # Release tag in URL differs from declared version.
+        bad_tag = base.replace(
+            "/releases/download/v0.2.0/demo-tool-v0.2.0-aarch64-apple-darwin.tar.gz",
+            "/releases/download/v0.1.9/demo-tool-v0.2.0-aarch64-apple-darwin.tar.gz",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "demo-tool.rb")
+            pathlib.Path(path).write_text(bad_tag, encoding="utf-8")
+            with self.assertRaisesRegex(AssertionError, r"release tag 'v0\.1\.9' does not match 'v0\.2\.0'"):
+                validate_formulas.validate_formula(path)
+
+        # Release tag matches v0.2.0, but asset filename still carries stale v0.1.9.
+        bad_filename_ver = base.replace(
+            "/releases/download/v0.2.0/demo-tool-v0.2.0-aarch64-apple-darwin.tar.gz",
+            "/releases/download/v0.2.0/demo-tool-v0.1.9-aarch64-apple-darwin.tar.gz",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "demo-tool.rb")
+            pathlib.Path(path).write_text(bad_filename_ver, encoding="utf-8")
+            with self.assertRaisesRegex(
+                AssertionError, r"embeds mismatched version 'v0\.1\.9', expected 'v0\.2\.0'"
+            ):
+                validate_formulas.validate_formula(path)
+
+        # Prerelease tag in URL when formula declares final version.
+        bad_prerelease_tag = base.replace(
+            "/releases/download/v0.2.0/demo-tool-v0.2.0-aarch64-apple-darwin.tar.gz",
+            "/releases/download/v0.2.0-rc.1/demo-tool-v0.2.0-aarch64-apple-darwin.tar.gz",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "demo-tool.rb")
+            pathlib.Path(path).write_text(bad_prerelease_tag, encoding="utf-8")
+            with self.assertRaisesRegex(
+                AssertionError, r"release tag 'v0\.2\.0-rc\.1' does not match 'v0\.2\.0'"
+            ):
+                validate_formulas.validate_formula(path)
+
+    def test_readme_stale_version_detection_outside_table_and_cross_formula(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            formula_dir = os.path.join(tmp, "Formula")
+            os.makedirs(formula_dir)
+            pathlib.Path(os.path.join(formula_dir, "alpha.rb")).write_text(
+                make_valid_formula(name="alpha", class_name="Alpha", version="0.5.0"),
+                encoding="utf-8",
+            )
+            pathlib.Path(os.path.join(formula_dir, "beta.rb")).write_text(
+                make_valid_formula(name="beta", class_name="Beta", version="0.13.0"),
+                encoding="utf-8",
+            )
+            readme_path = os.path.join(tmp, "README.md")
+
+            # Clean README (including IPv4 literal that is not a SemVer) passes.
+            clean_readme = make_readme([("alpha", "0.5.0"), ("beta", "0.13.0")])
+            pathlib.Path(readme_path).write_text(
+                clean_readme + "\nLocalhost example: 127.0.0.1.\n", encoding="utf-8"
+            )
+            self.assertEqual(validate_formulas.validate_tap(formula_dir, readme_path), (2, 8))
+
+            # Stale version in prose outside table fails.
+            stale_prose = clean_readme + "\nPreviously shipped v0.4.0 for testing.\n"
+            pathlib.Path(readme_path).write_text(stale_prose, encoding="utf-8")
+            with self.assertRaisesRegex(AssertionError, r"stale version reference.*v0\.4\.0"):
+                validate_formulas.validate_tap(formula_dir, readme_path)
+
+            # Stale version referencing another formula's current version fails.
+            cross_formula_stale = clean_readme + "\nInstall beta v0.5.0 for legacy hosts.\n"
+            pathlib.Path(readme_path).write_text(cross_formula_stale, encoding="utf-8")
+            with self.assertRaisesRegex(
+                AssertionError, r"stale version 'v0\.5\.0' for formula 'beta' \(expected '0\.13\.0'\)"
+            ):
+                validate_formulas.validate_tap(formula_dir, readme_path)
+
+            # Stale version embedded in description cell of table row fails.
+            stale_cell = clean_readme.replace("Demo tool", "Demo tool since v0.4.0", 1)
+            pathlib.Path(readme_path).write_text(stale_cell, encoding="utf-8")
+            with self.assertRaisesRegex(
+                AssertionError, r"stale version 'v0\.4\.0' on 'alpha' row \(expected '0\.5\.0'\)"
+            ):
+                validate_formulas.validate_tap(formula_dir, readme_path)
 
 
 if __name__ == "__main__":

@@ -24,12 +24,12 @@ jobs:
         run: |
           python3 -m py_compile scripts/*.py tests/*.py
           python3 -W error -m unittest discover -s tests -v
-      - name: Check tap platform and manpage completeness report
-        run: python3 scripts/tap_report.py --check-complete --json
-      - name: Validate formula structure, arch alignment, SHA-256 digests, and binary headers
+      - name: Check tap DSL audit, platform coverage, manpage, and README sync report
+        run: python3 scripts/tap_report.py --check-complete --check-readme --json
+      - name: Validate formula DSL, arch alignment, README sync, SHA-256 digests, and binary headers
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: python3 scripts/validate_formulas.py --verify-sha
+        run: python3 scripts/validate_formulas.py --check-readme --verify-sha
 
   brew-e2e:
     name: Brew Install & Test (${{ matrix.os }})

@@ -18,4 +18,4 @@ brew install alexander-src/tap/oa
 
 ## Verification
 
-Every pull request runs `ruby -c Formula/*.rb`, `python3 scripts/tap_report.py --check-complete --json`, and `python3 scripts/validate_formulas.py --verify-sha` to confirm Ruby syntax, 4-platform prebuilt and manpage coverage, Homebrew class/description constraints, version/URL consistency, and exact SHA-256 digests against live release archives.
+Every pull request runs `ruby -c Formula/*.rb`, `python3 scripts/tap_report.py --check-complete --check-readme --json`, and `python3 scripts/validate_formulas.py --check-readme --verify-sha` to confirm Ruby syntax, Homebrew strict DSL rules (`desc`, HTTPS `homepage`, SPDX `license`, SemVer `version`), 4-platform distinct URL/SHA-256 and manpage coverage, exact `README.md` version sync, and live release archive SHA-256 digests.

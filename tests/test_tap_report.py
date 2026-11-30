@@ -292,6 +292,97 @@ class TestTapReport(unittest.TestCase):
             self.assertIn("license must be non-empty", err.getvalue())
             self.assertIn("does not match expected formula binary", err.getvalue())
 
+    def test_tap_report_detects_dsl_duplicate_sha_mismatched_url_and_readme_drift(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            formula_dir = os.path.join(tmp, "Formula")
+            os.makedirs(formula_dir)
+            readme_path = os.path.join(tmp, "README.md")
+
+            good_formula = make_formula_text(name="demo-tool", version="1.2.3")
+            pathlib.Path(os.path.join(formula_dir, "demo-tool.rb")).write_text(
+                good_formula, encoding="utf-8"
+            )
+            good_readme = (
+                "# tap\n\n"
+                "| Formula | Version | Platforms | Description |\n"
+                "| --- | --- | --- | --- |\n"
+                "| `demo-tool` | `1.2.3` | macOS + Linux | Compact synthetic CLI |\n"
+            )
+            pathlib.Path(readme_path).write_text(good_readme, encoding="utf-8")
+
+            # Clean formula + synced README passes --check-complete --check-readme.
+            out = io.StringIO()
+            err = io.StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                rc = tap_report.main(
+                    ["--formula-dir", formula_dir, "--check-complete", "--check-readme", "--json"]
+                )
+            self.assertEqual(rc, 0, msg=err.getvalue())
+            payload = json.loads(out.getvalue())
+            self.assertTrue(payload["summary"]["all_complete"])
+            self.assertTrue(payload["summary"]["readme_checked"])
+            self.assertTrue(payload["summary"]["readme_synced"])
+            self.assertEqual(payload["summary"]["readme_issues"], [])
+            self.assertEqual(payload["formulas"][0]["unique_url_count"], 4)
+
+            # README table version drift fails --check-complete.
+            pathlib.Path(readme_path).write_text(
+                good_readme.replace("`1.2.3`", "`1.2.2`"), encoding="utf-8"
+            )
+            err_drift = io.StringIO()
+            with redirect_stdout(io.StringIO()), redirect_stderr(err_drift):
+                rc_drift = tap_report.main(
+                    ["--formula-dir", formula_dir, "--check-complete", "--json"]
+                )
+            self.assertEqual(rc_drift, 1)
+            self.assertIn("README DRIFT:", err_drift.getvalue())
+            self.assertIn("version drift detected: demo-tool", err_drift.getvalue())
+
+            # Stale version in README prose fails --check-readme.
+            pathlib.Path(readme_path).write_text(
+                good_readme + "\nLegacy notes for v1.1.0.\n", encoding="utf-8"
+            )
+            err_stale = io.StringIO()
+            with redirect_stdout(io.StringIO()), redirect_stderr(err_stale):
+                rc_stale = tap_report.main(
+                    ["--formula-dir", formula_dir, "--check-readme", "--json"]
+                )
+            self.assertEqual(rc_stale, 1)
+            self.assertIn("stale version reference", err_stale.getvalue())
+
+            # Restore clean README, then introduce bad desc, invalid SPDX, duplicate SHA-256,
+            # and mismatched URL version in the formula.
+            pathlib.Path(readme_path).write_text(good_readme, encoding="utf-8")
+            broken_formula = (
+                good_formula.replace(
+                    'desc "Compact synthetic CLI formula for tap report tests"',
+                    'desc "A bad description with trailing period."',
+                )
+                .replace('license "MIT"', 'license "Fake-License"')
+                .replace(f'sha256 "{SHA_2}"', f'sha256 "{SHA_1}"')
+                .replace(
+                    "demo-tool-v1.2.3-x86_64-unknown-linux-gnu.tar.gz",
+                    "demo-tool-v1.2.2-x86_64-unknown-linux-gnu.tar.gz",
+                )
+            )
+            pathlib.Path(os.path.join(formula_dir, "demo-tool.rb")).write_text(
+                broken_formula, encoding="utf-8"
+            )
+            out_bad = io.StringIO()
+            err_bad = io.StringIO()
+            with redirect_stdout(out_bad), redirect_stderr(err_bad):
+                rc_bad = tap_report.main(
+                    ["--formula-dir", formula_dir, "--check-complete", "--check-readme", "--json"]
+                )
+            self.assertEqual(rc_bad, 1)
+            bad_payload = json.loads(out_bad.getvalue())
+            self.assertFalse(bad_payload["summary"]["all_complete"])
+            issues_joined = "\n".join(bad_payload["formulas"][0]["issues"])
+            self.assertIn("desc should not end with a period", issues_joined)
+            self.assertIn("invalid SPDX license 'Fake-License'", issues_joined)
+            self.assertIn("duplicate sha256", issues_joined)
+            self.assertIn("embeds mismatched version 'v1.2.2'", issues_joined)
+
 
 if __name__ == "__main__":
     unittest.main()

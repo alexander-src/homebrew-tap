@@ -65,6 +65,76 @@ _EXPECTED_PLATFORMS = frozenset(
     }
 )
 
+_SEMVER_RE = re.compile(
+    r"^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)"
+    r"(?:-(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)"
+    r"(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*)?"
+    r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$"
+)
+_DESC_ARTICLE_RE = re.compile(r"^(?:a|an|the)\s+", re.IGNORECASE)
+_URL_CORE_VERSION_RE = re.compile(r"(?<![A-Za-z0-9])v(\d+\.\d+\.\d+)(?![.\d])")
+_GITHUB_RELEASE_TAG_RE = re.compile(r"/releases/download/([^/]+)/")
+_GITHUB_ARCHIVE_TAG_RE = re.compile(
+    r"/archive/refs/tags/([^/]+?)(?:\.tar\.(?:gz|xz|bz2|zst)|\.tgz|\.zip)$"
+)
+_README_SEMVER_RE = re.compile(
+    r"(?<![A-Za-z0-9._-])v?((?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)"
+    r"(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)(?![A-Za-z0-9_-]|\.\d)"
+)
+_SPDX_TOKEN_RE = re.compile(r"\(|\)|[^\s()]+")
+
+_VALID_SPDX_LICENSES = frozenset(
+    {
+        "0BSD",
+        "AGPL-3.0-only",
+        "AGPL-3.0-or-later",
+        "Apache-2.0",
+        "Artistic-2.0",
+        "BSD-2-Clause",
+        "BSD-3-Clause",
+        "BSL-1.0",
+        "BlueOak-1.0.0",
+        "CC-BY-4.0",
+        "CC-BY-SA-4.0",
+        "CC0-1.0",
+        "EPL-2.0",
+        "EUPL-1.2",
+        "GPL-2.0-only",
+        "GPL-2.0-or-later",
+        "GPL-3.0-only",
+        "GPL-3.0-or-later",
+        "ISC",
+        "LGPL-2.1-only",
+        "LGPL-2.1-or-later",
+        "LGPL-3.0-only",
+        "LGPL-3.0-or-later",
+        "MIT",
+        "MIT-0",
+        "MPL-2.0",
+        "NCSA",
+        "OFL-1.1",
+        "PostgreSQL",
+        "Python-2.0",
+        "UPL-1.0",
+        "Unlicense",
+        "WTFPL",
+        "Zlib",
+    }
+)
+_VALID_SPDX_EXCEPTIONS = frozenset(
+    {
+        "Autoconf-exception-2.0",
+        "Autoconf-exception-3.0",
+        "Bison-exception-2.2",
+        "Classpath-exception-2.0",
+        "Font-exception-2.0",
+        "GCC-exception-3.1",
+        "LLVM-exception",
+        "Libtool-exception",
+        "Swift-exception",
+    }
+)
+
 
 @dataclasses.dataclass(frozen=True)
 class PlatformArtifact:
@@ -367,6 +437,26 @@ def validate_branch_alignment(
     assert not missing_targets, (
         f"{path}: missing (os, arch) branch coverage for {missing_targets}"
     )
+
+    seen_urls: dict[str, PlatformArtifact] = {}
+    for branch in branches:
+        prev_url = seen_urls.get(branch.url)
+        if prev_url is not None:
+            same_source_archive = (
+                prev_url.is_source_archive and branch.is_source_archive
+            )
+            same_universal_macos = (
+                prev_url.os_name == "macos"
+                and branch.os_name == "macos"
+                and "universal"
+                in posixpath.basename(urllib.parse.urlparse(branch.url).path).lower()
+            )
+            assert same_source_archive or same_universal_macos, (
+                f"{path}: duplicate url {branch.url} shared by "
+                f"({prev_url.os_name}, {prev_url.arch}) and ({branch.os_name}, {branch.arch})"
+            )
+        else:
+            seen_urls[branch.url] = branch
 
     seen_digests: dict[str, PlatformArtifact] = {}
     for branch in branches:
@@ -732,10 +822,104 @@ def download_artifact(
             attempt += 1
 
 
+def validate_spdx_license(expression: str) -> bool:
+    """Return True if expression is a valid SPDX license identifier or compound expression."""
+    tokens = _SPDX_TOKEN_RE.findall(expression.strip())
+    if not tokens:
+        return False
+
+    pos = 0
+
+    def parse_expr() -> bool:
+        if not parse_term():
+            return False
+        nonlocal pos
+        while pos < len(tokens) and tokens[pos] in {"AND", "OR"}:
+            pos += 1
+            if not parse_term():
+                return False
+        return True
+
+    def parse_term() -> bool:
+        nonlocal pos
+        if pos >= len(tokens):
+            return False
+        tok = tokens[pos]
+        if tok == "(":
+            pos += 1
+            if not parse_expr():
+                return False
+            if pos >= len(tokens) or tokens[pos] != ")":
+                return False
+            pos += 1
+            return True
+        if tok not in _VALID_SPDX_LICENSES:
+            return False
+        pos += 1
+        if pos < len(tokens) and tokens[pos] == "WITH":
+            pos += 1
+            if pos >= len(tokens) or tokens[pos] not in _VALID_SPDX_EXCEPTIONS:
+                return False
+            pos += 1
+        return True
+
+    return parse_expr() and pos == len(tokens)
+
+
+def extract_desc(path: str, text: str, name: str | None = None) -> str:
+    """Extract and validate Homebrew strict audit rules for desc."""
+    target_name = formula_name(path) if name is None else name
+    for raw_line in text.splitlines():
+        code = _strip_ruby_comment(raw_line).strip()
+        m = re.fullmatch(r'desc\s+(["\'])(.*)\1', code)
+        if not m:
+            continue
+        desc = m.group(2)
+        assert desc.strip(), f"{path}: desc must be non-empty"
+        assert desc == desc.strip(), (
+            f"{path}: desc must not have leading or trailing whitespace: {desc!r}"
+        )
+        assert len(desc) <= 80, f"{path}: desc exceeds 80 chars ({len(desc)})"
+        assert desc[0].isupper(), (
+            f"{path}: desc must start with an uppercase letter, got {desc!r}"
+        )
+        assert not desc.endswith("."), f"{path}: desc should not end with a period"
+        assert not desc.endswith("!"), (
+            f"{path}: desc should not end with an exclamation mark"
+        )
+        assert not _DESC_ARTICLE_RE.match(desc), (
+            f"{path}: desc should not start with an article ('A', 'An', or 'The'): {desc!r}"
+        )
+        name_variants = {target_name}
+        if "-" in target_name:
+            name_variants.add(target_name.replace("-", " "))
+        if "_" in target_name:
+            name_variants.add(target_name.replace("_", " "))
+        for variant in sorted(name_variants):
+            if re.search(
+                rf"(?<![A-Za-z0-9]){re.escape(variant)}(?![A-Za-z0-9])",
+                desc,
+                re.IGNORECASE,
+            ):
+                raise AssertionError(
+                    f"{path}: desc should not repeat formula name {target_name!r}: {desc!r}"
+                )
+        return desc
+    raise AssertionError(f"{path}: missing desc")
+
+
 def extract_version(path: str, text: str) -> str:
-    ver_m = re.search(r'^\s*version\s+"([^"]+)"', text, re.MULTILINE)
-    assert ver_m, f"{path}: missing version"
-    return ver_m.group(1)
+    """Extract and validate that version is a valid SemVer string."""
+    for raw_line in text.splitlines():
+        code = _strip_ruby_comment(raw_line).strip()
+        m = re.fullmatch(r'version\s+(["\'])([^"\']*)\1', code)
+        if m:
+            version = m.group(2)
+            assert _SEMVER_RE.fullmatch(version), (
+                f"{path}: version must be valid SemVer (MAJOR.MINOR.PATCH), got {version!r}"
+            )
+            return version
+    raise AssertionError(f"{path}: missing version")
 
 
 def extract_homepage(path: str, text: str) -> str:
@@ -748,7 +932,7 @@ def extract_homepage(path: str, text: str) -> str:
             parsed = urllib.parse.urlparse(url)
             assert (
                 parsed.scheme == "https"
-                and bool(parsed.netloc)
+                and bool(parsed.hostname)
                 and not any(ch.isspace() for ch in url)
             ), f"{path}: homepage must be a valid https:// URL, got {url!r}"
             return url
@@ -756,15 +940,50 @@ def extract_homepage(path: str, text: str) -> str:
 
 
 def extract_license(path: str, text: str) -> str:
-    """Extract and validate that license is present and non-empty."""
+    """Extract and validate that license is present and a valid SPDX expression."""
     for raw_line in text.splitlines():
         code = _strip_ruby_comment(raw_line).strip()
         m = re.fullmatch(r'license\s+(["\'])([^"\']*)\1', code)
         if m:
             value = m.group(2).strip()
             assert value, f"{path}: license must be non-empty"
+            assert validate_spdx_license(value), (
+                f"{path}: invalid SPDX license {value!r}"
+            )
             return value
     raise AssertionError(f"{path}: missing license")
+
+
+def validate_url_version(path: str, url: str, version: str) -> None:
+    """Validate that an artifact URL is valid HTTPS and references only the exact formula version."""
+    parsed = urllib.parse.urlparse(url)
+    assert (
+        parsed.scheme == "https"
+        and bool(parsed.hostname)
+        and not any(ch.isspace() for ch in url)
+    ), f"{path}: artifact url must be a valid https:// URL, got {url!r}"
+
+    expected_tag = f"v{version}"
+    rel_m = _GITHUB_RELEASE_TAG_RE.search(parsed.path)
+    if rel_m is not None:
+        assert rel_m.group(1) == expected_tag, (
+            f"{path}: url {url} release tag {rel_m.group(1)!r} does not match {expected_tag!r}"
+        )
+    arch_m = _GITHUB_ARCHIVE_TAG_RE.search(parsed.path)
+    if arch_m is not None:
+        assert arch_m.group(1) == expected_tag, (
+            f"{path}: url {url} archive tag {arch_m.group(1)!r} does not match {expected_tag!r}"
+        )
+
+    assert re.search(rf"(?<![A-Za-z0-9])v{re.escape(version)}(?![0-9]|\.\d)", url), (
+        f"{path}: url {url} does not reference v{version}"
+    )
+
+    core_version = version.split("-", 1)[0].split("+", 1)[0]
+    for found_core in _URL_CORE_VERSION_RE.findall(parsed.path):
+        assert found_core == core_version, (
+            f"{path}: url {url} embeds mismatched version 'v{found_core}', expected 'v{version}'"
+        )
 
 
 def validate_formula(path: str, verify_sha: bool = False) -> int:
@@ -776,11 +995,8 @@ def validate_formula(path: str, verify_sha: bool = False) -> int:
         f"{path}: expected 'class {cls} < Formula'"
     )
 
-    desc_m = re.search(r'^\s*desc\s+"([^"]+)"', text, re.MULTILINE)
-    assert desc_m, f"{path}: missing desc"
-    desc = desc_m.group(1)
-    assert len(desc) <= 80, f"{path}: desc exceeds 80 chars ({len(desc)})"
-    assert not desc.endswith("."), f"{path}: desc should not end with a period"
+    bin_name = formula_name(path)
+    extract_desc(path, text, bin_name)
 
     version = extract_version(path, text)
     extract_homepage(path, text)
@@ -789,7 +1005,6 @@ def validate_formula(path: str, verify_sha: bool = False) -> int:
     install_block = extract_ruby_block(text, r"^\s*def\s+install\b")
     assert install_block is not None, f"{path}: missing or unclosed def install block"
 
-    bin_name = formula_name(path)
     extract_bin_installs(path, install_block, bin_name)
     expected_manpages = extract_man1_installs(path, install_block, bin_name)
 
@@ -838,9 +1053,7 @@ def validate_formula(path: str, verify_sha: bool = False) -> int:
 
     downloaded_cache: dict[str, bytes] = {}
     for branch in branches:
-        assert f"v{version}" in branch.url, (
-            f"{path}: url {branch.url} does not reference v{version}"
-        )
+        validate_url_version(path, branch.url, version)
         if verify_sha:
             if branch.url not in downloaded_cache:
                 data = download_artifact(branch.url)
@@ -959,12 +1172,15 @@ def smoke_test_native(formula_dir: str = "Formula") -> int:
     return tested
 
 
-def parse_readme_formulas(readme_text: str) -> dict[str, str]:
+def _parse_readme_table_rows(
+    readme_text: str,
+) -> tuple[dict[str, str], dict[int, str]]:
     entries: dict[str, str] = {}
+    table_row_formulas: dict[int, str] = {}
     in_table = False
     seen_separator = False
 
-    for raw_line in readme_text.splitlines():
+    for line_no, raw_line in enumerate(readme_text.splitlines(), start=1):
         line = raw_line.strip()
         if not line.startswith("|"):
             if in_table:
@@ -994,8 +1210,64 @@ def parse_readme_formulas(readme_text: str) -> dict[str, str]:
         assert version, f"README.md: empty version for formula '{name}'"
         assert name not in entries, f"README.md: duplicate formula entry '{name}'"
         entries[name] = version
+        table_row_formulas[line_no] = name
 
+    return entries, table_row_formulas
+
+
+def parse_readme_formulas(readme_text: str) -> dict[str, str]:
+    entries, _ = _parse_readme_table_rows(readme_text)
     return entries
+
+
+def find_stale_readme_versions(
+    readme_text: str,
+    formula_versions: dict[str, str],
+    table_row_formulas: dict[int, str] | None = None,
+) -> list[str]:
+    """Return descriptions of any stale SemVer strings anywhere in README.md."""
+    if table_row_formulas is None:
+        _, table_row_formulas = _parse_readme_table_rows(readme_text)
+
+    current_versions = set(formula_versions.values())
+    stale: list[str] = []
+
+    for line_no, line in enumerate(readme_text.splitlines(), start=1):
+        row_formula = table_row_formulas.get(line_no)
+        for m in _README_SEMVER_RE.finditer(line):
+            found = m.group(1)
+            raw_token = m.group(0)
+            if row_formula is not None:
+                expected = formula_versions.get(row_formula)
+                if expected is not None and found != expected:
+                    stale.append(
+                        f"line {line_no}: stale version {raw_token!r} on '{row_formula}' row "
+                        f"(expected {expected!r})"
+                    )
+                continue
+
+            if found not in current_versions:
+                stale.append(
+                    f"line {line_no}: stale version {raw_token!r} does not match any "
+                    f"current formula version ({', '.join(sorted(current_versions))})"
+                )
+                continue
+
+            for fname, expected in sorted(formula_versions.items()):
+                if found == expected:
+                    continue
+                if re.search(
+                    rf"(?<![A-Za-z0-9_-]){re.escape(fname)}"
+                    rf"(?:/releases/(?:tag|download)/|[@\s:=]+)"
+                    rf"v?{re.escape(found)}(?![A-Za-z0-9_-]|\.\d)",
+                    line,
+                ):
+                    stale.append(
+                        f"line {line_no}: stale version {raw_token!r} for formula '{fname}' "
+                        f"(expected {expected!r})"
+                    )
+
+    return stale
 
 
 def validate_readme(readme_path: str, formula_versions: dict[str, str]) -> None:
@@ -1003,7 +1275,7 @@ def validate_readme(readme_path: str, formula_versions: dict[str, str]) -> None:
     with open(readme_path, encoding="utf-8") as fh:
         readme_text = fh.read()
 
-    readme_versions = parse_readme_formulas(readme_text)
+    readme_versions, table_row_formulas = _parse_readme_table_rows(readme_text)
     assert readme_versions, (
         f"{readme_path}: missing '| Formula | Version |' table with formula entries"
     )
@@ -1026,6 +1298,11 @@ def validate_readme(readme_path: str, formula_versions: dict[str, str]) -> None:
     ]
     assert not mismatches, (
         f"{readme_path}: version drift detected: {', '.join(mismatches)}"
+    )
+
+    stale = find_stale_readme_versions(readme_text, formula_versions, table_row_formulas)
+    assert not stale, (
+        f"{readme_path}: stale version reference(s) detected: {'; '.join(stale)}"
     )
 
 
@@ -1073,10 +1350,15 @@ def main(argv: list[str] | None = None) -> int:
         default="README.md",
         help="Path to README.md for 1:1 formula/version verification (default: README.md).",
     )
+    parser.add_argument(
+        "--check-readme",
+        action="store_true",
+        help="Enforce strict README.md formula table and stale-version drift checks (enabled by default for tap validation).",
+    )
     args = parser.parse_args(argv)
 
     try:
-        if args.smoke_native and not args.verify_sha:
+        if args.smoke_native and not args.verify_sha and not args.check_readme:
             tested = smoke_test_native(formula_dir=args.formula_dir)
             print(f"Native smoke test passed for {tested} prebuilt formula(s).")
             return 0
