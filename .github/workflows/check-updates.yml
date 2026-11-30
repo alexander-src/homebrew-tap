@@ -1,0 +1,44 @@
+name: Check Formula Updates
+
+on:
+  schedule:
+    # Weekly on Monday at 08:00 UTC
+    - cron: "0 8 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check-updates:
+    name: Check Upstream Releases
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Check latest upstream GitHub releases
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set +e
+          OUTPUT="$(python3 scripts/check_updates.py --check 2>&1)"
+          STATUS=$?
+          set -e
+
+          echo "$OUTPUT"
+          {
+            echo "## Homebrew Tap Release Drift Check"
+            echo ""
+            echo '```text'
+            echo "$OUTPUT"
+            echo '```'
+            echo ""
+            if [ "$STATUS" -eq 0 ]; then
+              echo "All formulas match the latest upstream GitHub Releases."
+            elif [ "$STATUS" -eq 1 ]; then
+              echo "One or more formulas are behind the latest upstream GitHub Release. Run \`python3 scripts/check_updates.py --dry-run\` or \`--write\` locally to prepare an update PR."
+            else
+              echo "Update check failed with exit code $STATUS."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          exit "$STATUS"

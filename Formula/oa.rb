@@ -30,5 +30,8 @@ class Oa < Formula
 
   test do
     assert_match "oa 0.10.0", shell_output("#{bin}/oa --version")
+    doctor_out = shell_output("#{bin}/oa doctor --json")
+    assert_match '"version": "0.10.0"', doctor_out
+    assert_match '"checks":', doctor_out
   end
 end
