@@ -13,7 +13,7 @@ brew install alexander-src/tap/oa
 | --- | --- | --- | --- |
 | `oa` | `0.11.0` | Prebuilt macOS (arm64, x86_64) and Linux (arm64, x86_64) | Rust guardrail that stops coding agents from faking benchmarks |
 | `isa-audit` | `0.5.0` | macOS (arm64/x86_64), Linux (x86_64/arm64) | Static x86-64 ELF64 binary ISA feature auditor and CI gate |
-| `bincompat` | `0.3.0` | macOS (arm64/x86_64), Linux (x86_64/arm64) | Static ELF64 scanner for Linux GLIBC/GLIBCXX floors and hardening |
+| `bincompat` | `0.4.0` | macOS (arm64/x86_64), Linux (x86_64/arm64) | Static ELF64 scanner for Linux GLIBC/GLIBCXX floors and hardening |
 | `convto` | `0.4.0` | macOS (arm64/x86_64), Linux (x86_64/arm64) | Zero-dependency Rust CLI file converter and size-optimizing shrinker |
 
 ## Verification
