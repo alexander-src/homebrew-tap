@@ -7,7 +7,7 @@ class Convto < Formula
   on_macos do
     if Hardware::CPU.arm?
       url "https://github.com/alexander-src/convto/releases/download/v0.2.1/convto-v0.2.1-aarch64-apple-darwin.tar.gz"
-      sha256 "e793c3015f2e411834152f7e9c3a134fa35fe74e2b4633f8c7c304e653aa2fa"
+      sha256 "e793c3015f2e411834152f7e79c3a134fa35fe74e2b4633f8c7c304e653aa2fa"
     else
       url "https://github.com/alexander-src/convto/archive/refs/tags/v0.2.1.tar.gz"
       sha256 "b6b0d4bc132bd13facb6397553ce46af7e700d2c62df1a2e7d660420e33b947b"

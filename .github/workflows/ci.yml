@@ -19,5 +19,9 @@ jobs:
             echo "Checking syntax: $f"
             ruby -c "$f"
           done
+      - name: Run validator and update-checker unit tests
+        run: |
+          python3 -m py_compile scripts/*.py tests/*.py
+          python3 -m unittest discover -s tests -v
       - name: Validate formula structure, versions, and SHA-256 checksums
         run: python3 scripts/validate_formulas.py --verify-sha
