@@ -478,6 +478,29 @@ class TestCheckUpdates(unittest.TestCase):
                 fh.write(updated)
             self.assertEqual(validate_formulas.validate_formula(path), 4)
 
+    def test_render_updated_real_oa_formula_updates_doctor_test_version(self) -> None:
+        oa_path = REPO_ROOT / "Formula" / "oa.rb"
+        old_text = oa_path.read_text(encoding="utf-8")
+        updated = check_updates.render_updated_formula(
+            old_text,
+            old_version="0.10.0",
+            new_version="0.11.0",
+            sha256_by_asset={
+                "oa-macos-arm64.tar.gz": "1" * 64,
+                "oa-macos-x86_64.tar.gz": "2" * 64,
+                "oa-linux-aarch64.tar.gz": "3" * 64,
+                "oa-linux-x86_64.tar.gz": "4" * 64,
+            },
+        )
+        self.assertIn('assert_match "oa 0.11.0"', updated)
+        self.assertIn('\'"version": "0.11.0"\'', updated)
+        self.assertNotIn("0.10.0", updated)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "oa.rb")
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(updated)
+            self.assertEqual(validate_formulas.validate_formula(path), 4)
+
     def test_render_updated_formula_rejects_missing_or_bad_digest(self) -> None:
         old_text = make_valid_formula(version="0.2.0")
         with self.assertRaisesRegex(ValueError, "Missing SHA-256"):

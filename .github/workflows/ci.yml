@@ -9,7 +9,8 @@ permissions:
   contents: read
 
 jobs:
-  verify:
+  validate:
+    name: Validate Formulas
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -25,3 +26,61 @@ jobs:
           python3 -m unittest discover -s tests -v
       - name: Validate formula structure, versions, and SHA-256 checksums
         run: python3 scripts/validate_formulas.py --verify-sha
+
+  brew-e2e:
+    name: Brew Install & Test (${{ matrix.os }})
+    needs: validate
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
+      HOMEBREW_NO_ANALYTICS: "1"
+      HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
+    steps:
+      - uses: actions/checkout@v5
+      - name: Locate Homebrew
+        run: |
+          set -euo pipefail
+          if command -v brew >/dev/null 2>&1; then
+            BREW_BIN="$(command -v brew)"
+          elif [ -x /home/linuxbrew/.linuxbrew/bin/brew ]; then
+            BREW_BIN="/home/linuxbrew/.linuxbrew/bin/brew"
+          elif [ -x /opt/homebrew/bin/brew ]; then
+            BREW_BIN="/opt/homebrew/bin/brew"
+          elif [ -x /usr/local/bin/brew ]; then
+            BREW_BIN="/usr/local/bin/brew"
+          else
+            echo "Homebrew not found on runner" >&2
+            exit 1
+          fi
+          eval "$("$BREW_BIN" shellenv)"
+          {
+            echo "HOMEBREW_PREFIX=$HOMEBREW_PREFIX"
+            echo "HOMEBREW_CELLAR=$HOMEBREW_CELLAR"
+            echo "HOMEBREW_REPOSITORY=$HOMEBREW_REPOSITORY"
+          } >> "$GITHUB_ENV"
+          echo "$HOMEBREW_PREFIX/bin" >> "$GITHUB_PATH"
+          echo "$HOMEBREW_PREFIX/sbin" >> "$GITHUB_PATH"
+          brew --version
+      - name: Register checked-out tap locally
+        run: |
+          set -euo pipefail
+          TAP_DIR="$(brew --repository)/Library/Taps/alexander-src/homebrew-tap"
+          rm -rf "$TAP_DIR"
+          mkdir -p "$(dirname "$TAP_DIR")"
+          cp -R "$GITHUB_WORKSPACE" "$TAP_DIR"
+          brew tap-info alexander-src/tap
+      - name: Install and test all formulas
+        run: |
+          set -euo pipefail
+          for f in Formula/*.rb; do
+            name="$(basename "$f" .rb)"
+            echo "=== Installing alexander-src/tap/${name} ==="
+            brew install --verbose "alexander-src/tap/${name}"
+            echo "=== Testing alexander-src/tap/${name} ==="
+            brew test --verbose "alexander-src/tap/${name}"
+          done
