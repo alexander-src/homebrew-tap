@@ -26,10 +26,17 @@ jobs:
           python3 -W error -m unittest discover -s tests -v
       - name: Check tap DSL audit, platform coverage, manpage, and README sync report
         run: python3 scripts/tap_report.py --check-complete --check-readme --json
-      - name: Validate formula DSL, arch alignment, README sync, SHA-256 digests, and binary headers
+      - name: Ensure groff is installed for man(1) roff verification
+        run: |
+          if ! command -v groff >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y groff
+          fi
+          groff --version | head -n 1
+      - name: Validate formula DSL, arch alignment, README sync, SHA-256 digests, binary headers, and bundled manpages
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: python3 scripts/validate_formulas.py --check-readme --verify-sha
+        run: python3 scripts/validate_formulas.py --check-readme --verify-sha --verify-manpages
 
   brew-e2e:
     name: Brew Install & Test (${{ matrix.os }})
