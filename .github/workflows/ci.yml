@@ -23,8 +23,10 @@ jobs:
       - name: Run validator and update-checker unit tests
         run: |
           python3 -m py_compile scripts/*.py tests/*.py
-          python3 -m unittest discover -s tests -v
-      - name: Validate formula structure, versions, and SHA-256 checksums
+          python3 -W error -m unittest discover -s tests -v
+      - name: Validate formula structure, arch alignment, SHA-256 digests, and binary headers
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: python3 scripts/validate_formulas.py --verify-sha
 
   brew-e2e:
@@ -84,3 +86,14 @@ jobs:
             echo "=== Testing alexander-src/tap/${name} ==="
             brew test --verbose "alexander-src/tap/${name}"
           done
+
+  linux-arm64-smoke:
+    name: Native Linux ARM64 Smoke Test
+    needs: validate
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v5
+      - name: Download, verify, and run prebuilt linux/arm64 binaries natively
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 scripts/validate_formulas.py --smoke-native
