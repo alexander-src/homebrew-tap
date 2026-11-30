@@ -737,17 +737,16 @@ class TestCheckUpdates(unittest.TestCase):
                 check_updates.parse_sha256sums(bad_line)
 
     def test_extract_formula_metadata_on_real_formulas(self) -> None:
-        expected = {
-            "bincompat": "0.2.0",
-            "convto": "0.2.1",
-            "isa-audit": "0.4.0",
-            "oa": "0.10.0",
-        }
-        for name, version in expected.items():
-            path = str(REPO_ROOT / "Formula" / f"{name}.rb")
-            meta = check_updates.extract_formula_metadata(path)
+        readme_versions = validate_formulas.parse_readme_formulas(
+            (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+        )
+        formula_paths = sorted((REPO_ROOT / "Formula").glob("*.rb"))
+        self.assertEqual(len(formula_paths), 4)
+        for path in formula_paths:
+            name = path.stem
+            meta = check_updates.extract_formula_metadata(str(path))
             self.assertEqual(meta.name, name)
-            self.assertEqual(meta.version, version)
+            self.assertEqual(meta.version, readme_versions[name])
             self.assertEqual(meta.repo, f"alexander-src/{name}")
             self.assertEqual(len(meta.artifacts), 4)
 
@@ -786,10 +785,12 @@ class TestCheckUpdates(unittest.TestCase):
     def test_render_updated_real_oa_formula_updates_doctor_test_version(self) -> None:
         oa_path = REPO_ROOT / "Formula" / "oa.rb"
         old_text = oa_path.read_text(encoding="utf-8")
+        old_version = check_updates.extract_formula_metadata(str(oa_path), old_text).version
+        new_version = "99.0.0"
         updated = check_updates.render_updated_formula(
             old_text,
-            old_version="0.10.0",
-            new_version="0.11.0",
+            old_version=old_version,
+            new_version=new_version,
             sha256_by_asset={
                 "oa-macos-arm64.tar.gz": "1" * 64,
                 "oa-macos-x86_64.tar.gz": "2" * 64,
@@ -797,9 +798,9 @@ class TestCheckUpdates(unittest.TestCase):
                 "oa-linux-x86_64.tar.gz": "4" * 64,
             },
         )
-        self.assertIn('assert_match "oa 0.11.0"', updated)
-        self.assertIn('\'"version": "0.11.0"\'', updated)
-        self.assertNotIn("0.10.0", updated)
+        self.assertIn(f'assert_match "oa {new_version}"', updated)
+        self.assertIn(f'\'"version": "{new_version}"\'', updated)
+        self.assertNotIn(old_version, updated)
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "oa.rb")
             with open(path, "w", encoding="utf-8") as fh:
