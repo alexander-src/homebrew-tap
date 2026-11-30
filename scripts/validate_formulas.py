@@ -11,6 +11,7 @@ import os
 import platform
 import posixpath
 import re
+import shutil
 import struct
 import subprocess
 import sys
@@ -20,6 +21,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zipfile
 from collections.abc import Callable
 
 _RUBY_BLOCK_OPEN_RE = re.compile(
@@ -82,6 +84,9 @@ _README_SEMVER_RE = re.compile(
     r"(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)(?![A-Za-z0-9_-]|\.\d)"
 )
 _SPDX_TOKEN_RE = re.compile(r"\(|\)|[^\s()]+")
+_MANPAGE_PLACEHOLDER_RE = re.compile(
+    r"\{\{\s*[A-Za-z0-9_.-]+\s*\}\}|@@[A-Z][A-Z0-9_]+@@|__[A-Z][A-Z0-9_]+__|%%[A-Z][A-Z0-9_]+%%"
+)
 
 _VALID_SPDX_LICENSES = frozenset(
     {
@@ -719,14 +724,264 @@ def extract_archive_relpaths(
     return dict(file_entries)
 
 
+def extract_zip_relpaths(
+    zf: zipfile.ZipFile, context: str
+) -> dict[str, zipfile.ZipInfo]:
+    """Validate zip member path safety and return relative file paths mapped to ZipInfo."""
+    infos = zf.infolist()
+    assert infos, f"{context}: zip archive is empty"
+    file_entries: list[tuple[str, zipfile.ZipInfo]] = []
+    for info in infos:
+        raw_name = info.filename
+        cleaned = raw_name.rstrip("/")
+        if cleaned:
+            assert _is_safe_tar_relpath(cleaned), (
+                f"{context}: unsafe zip archive member path {raw_name!r}"
+            )
+        if info.is_dir():
+            continue
+        norm = posixpath.normpath(raw_name).removeprefix("./")
+        file_entries.append((norm, info))
+
+    if file_entries and all("/" in p for p, _ in file_entries):
+        top_dirs = {p.split("/", 1)[0] for p, _ in file_entries}
+        if len(top_dirs) == 1 and next(iter(top_dirs)) not in {
+            "man",
+            "bin",
+            "share",
+            "doc",
+        }:
+            return {p.split("/", 1)[1]: info for p, info in file_entries}
+
+    return dict(file_entries)
+
+
+def _tokenize_roff_args(raw_args: str, context: str) -> list[str]:
+    """Split roff macro arguments respecting double-quoted strings."""
+    args: list[str] = []
+    idx = 0
+    n = len(raw_args)
+    while idx < n:
+        while idx < n and raw_args[idx].isspace():
+            idx += 1
+        if idx >= n:
+            break
+        if raw_args[idx] == '"':
+            idx += 1
+            buf: list[str] = []
+            closed = False
+            while idx < n:
+                ch = raw_args[idx]
+                if ch == '"':
+                    if idx + 1 < n and raw_args[idx + 1] == '"':
+                        buf.append('"')
+                        idx += 2
+                        continue
+                    closed = True
+                    idx += 1
+                    break
+                buf.append(ch)
+                idx += 1
+            assert closed, f"{context}: unclosed double quote in roff line: {raw_args!r}"
+            args.append("".join(buf))
+        else:
+            start = idx
+            while idx < n and not raw_args[idx].isspace():
+                idx += 1
+            args.append(raw_args[start:idx])
+    return args
+
+
+def validate_manpage_bytes(
+    data: bytes,
+    binary_name: str,
+    context: str,
+    *,
+    run_groff: bool = True,
+    groff_bin: str | None = None,
+) -> str:
+    """Validate man(1) UTF-8 encoding, .TH/.SH structure, placeholders, and optional groff roff lint."""
+    assert data, f"{context}: manpage is empty"
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise AssertionError(f"{context}: manpage is not valid UTF-8: {exc}") from exc
+    assert "\x00" not in text, f"{context}: manpage contains NUL byte"
+
+    lines = text.splitlines()
+    first_content_idx: int | None = None
+    for idx, line in enumerate(lines):
+        stripped = line.strip()
+        if not stripped or stripped.startswith(('.\\"', "'\\\"")):
+            continue
+        first_content_idx = idx
+        break
+
+    assert first_content_idx is not None, f"{context}: manpage contains no content"
+    th_line = lines[first_content_idx].rstrip()
+    assert re.match(r"^\.TH\s+", th_line), (
+        f"{context}: manpage must start with a '.TH <NAME> 1' header, got {th_line!r}"
+    )
+    th_args = _tokenize_roff_args(th_line[3:].strip(), context)
+    assert len(th_args) >= 2, (
+        f"{context}: malformed .TH header (expected at least name and section): {th_line!r}"
+    )
+    th_name = th_args[0].replace(r"\-", "-")
+    th_section = th_args[1]
+    assert th_name.lower() == binary_name.lower(), (
+        f"{context}: .TH title {th_args[0]!r} does not match expected binary {binary_name!r}"
+    )
+    assert th_section == "1", (
+        f"{context}: .TH section must be '1' for man(1), got {th_section!r}"
+    )
+
+    headings: list[str] = []
+    in_name_section = False
+    name_section_has_body = False
+    for line_no, raw_line in enumerate(lines, start=1):
+        stripped = raw_line.strip()
+        if stripped == ".":
+            raise AssertionError(
+                f"{context}: line {line_no} contains a lone '.' broken roff macro token"
+            )
+        if re.match(r"^\.TH\s*$", raw_line):
+            raise AssertionError(f"{context}: line {line_no} contains an empty .TH macro")
+        if re.match(r"^\.SH\s*$", raw_line):
+            raise AssertionError(f"{context}: line {line_no} contains an empty .SH heading")
+
+        placeholder_m = _MANPAGE_PLACEHOLDER_RE.search(raw_line)
+        assert placeholder_m is None, (
+            f"{context}: line {line_no} contains raw template placeholder "
+            f"{placeholder_m.group(0)!r}"
+        )
+
+        if re.match(r"^\.SH\s+", raw_line):
+            sh_args = _tokenize_roff_args(raw_line[3:].strip(), f"{context} line {line_no}")
+            assert sh_args and sh_args[0].strip(), (
+                f"{context}: line {line_no} has empty .SH heading title"
+            )
+            heading = " ".join(sh_args).strip().upper()
+            headings.append(heading)
+            in_name_section = heading == "NAME"
+            continue
+
+        if in_name_section and stripped and not stripped.startswith('.\\"'):
+            name_section_has_body = True
+
+    assert "NAME" in headings, f"{context}: manpage is missing required '.SH NAME' section"
+    assert name_section_has_body, f"{context}: manpage '.SH NAME' section has no body"
+    assert "SYNOPSIS" in headings, (
+        f"{context}: manpage is missing required '.SH SYNOPSIS' section"
+    )
+
+    if not run_groff:
+        return "structural-ok"
+
+    groff_path = groff_bin if groff_bin is not None else shutil.which("groff")
+    if not groff_path:
+        return "groff-unavailable"
+
+    proc = subprocess.run(
+        [groff_path, "-Tutf8", "-man", "-ww", "-z"],
+        input=data,
+        capture_output=True,
+        timeout=30,
+        check=False,
+    )
+    stderr_text = proc.stderr.decode("utf-8", errors="replace").strip()
+    assert proc.returncode == 0 and not stderr_text, (
+        f"{context}: groff reported roff warning/error (rc={proc.returncode}): {stderr_text}"
+    )
+    return "groff-ok"
+
+
+def validate_archive_manpages(
+    data: bytes,
+    expected_manpages: tuple[str, ...] | list[str],
+    binary_name: str,
+    context: str,
+    *,
+    is_zip: bool = False,
+    run_groff: bool = True,
+    groff_bin: str | None = None,
+) -> list[str]:
+    """Extract and validate declared man(1) files from a .tar.gz or .zip archive."""
+    assert expected_manpages, f"{context}: no man1.install targets declared to verify"
+    statuses: list[str] = []
+
+    if is_zip:
+        try:
+            with zipfile.ZipFile(io.BytesIO(data), mode="r") as zf:
+                relpaths = extract_zip_relpaths(zf, context)
+                for man_relpath in expected_manpages:
+                    man_info = relpaths.get(man_relpath)
+                    assert man_info is not None, (
+                        f"{context}: zip archive does not contain declared manpage "
+                        f"'{man_relpath}'"
+                    )
+                    man_bytes = zf.read(man_info)
+                    assert len(man_bytes) > 0, (
+                        f"{context}: declared manpage '{man_relpath}' is empty"
+                    )
+                    statuses.append(
+                        validate_manpage_bytes(
+                            man_bytes,
+                            binary_name=binary_name,
+                            context=f"{context} ({man_relpath})",
+                            run_groff=run_groff,
+                            groff_bin=groff_bin,
+                        )
+                    )
+        except zipfile.BadZipFile as exc:
+            raise AssertionError(f"{context}: invalid zip archive: {exc}") from exc
+        return statuses
+
+    try:
+        with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tar:
+            members = validate_tar_safety(tar, context)
+            relpaths_tar = extract_archive_relpaths(members)
+            for man_relpath in expected_manpages:
+                man_member = relpaths_tar.get(man_relpath)
+                assert man_member is not None, (
+                    f"{context}: prebuilt archive does not contain declared manpage "
+                    f"'{man_relpath}'"
+                )
+                assert man_member.size > 0, (
+                    f"{context}: declared manpage '{man_relpath}' is empty"
+                )
+                extracted = tar.extractfile(man_member)
+                assert extracted is not None, (
+                    f"{context}: could not read declared manpage '{man_relpath}' from archive"
+                )
+                man_bytes = extracted.read()
+                statuses.append(
+                    validate_manpage_bytes(
+                        man_bytes,
+                        binary_name=binary_name,
+                        context=f"{context} ({man_relpath})",
+                        run_groff=run_groff,
+                        groff_bin=groff_bin,
+                    )
+                )
+    except tarfile.TarError as exc:
+        raise AssertionError(f"{context}: invalid gzip tar archive: {exc}") from exc
+
+    return statuses
+
+
 def validate_archive_bytes(
     data: bytes,
     binary_name: str,
     branch: PlatformArtifact,
     context: str,
     expected_manpages: tuple[str, ...] | list[str] = (),
-) -> None:
+    *,
+    verify_manpages: bool = False,
+    run_groff: bool = True,
+    groff_bin: str | None = None,
+) -> list[str]:
     """Inspect a downloaded .tar.gz archive for path safety, Cargo.toml, binary headers, and manpages."""
+    manpage_statuses: list[str] = []
     try:
         with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tar:
             members = validate_tar_safety(tar, context)
@@ -737,7 +992,7 @@ def validate_archive_bytes(
                     for m in members
                 )
                 assert has_cargo, f"{context}: source archive does not contain Cargo.toml"
-                return
+                return manpage_statuses
 
             relpaths = extract_archive_relpaths(members)
             for man_relpath in expected_manpages:
@@ -749,6 +1004,20 @@ def validate_archive_bytes(
                 assert man_member.size > 0, (
                     f"{context}: declared manpage '{man_relpath}' is empty"
                 )
+                if verify_manpages:
+                    man_file = tar.extractfile(man_member)
+                    assert man_file is not None, (
+                        f"{context}: could not read declared manpage '{man_relpath}'"
+                    )
+                    manpage_statuses.append(
+                        validate_manpage_bytes(
+                            man_file.read(),
+                            binary_name=binary_name,
+                            context=f"{context} ({man_relpath})",
+                            run_groff=run_groff,
+                            groff_bin=groff_bin,
+                        )
+                    )
 
             bin_member = next(
                 (
@@ -775,6 +1044,7 @@ def validate_archive_bytes(
         expected_arch=branch.arch,
         context=context,
     )
+    return manpage_statuses
 
 
 def _is_retryable_http_status(code: int) -> bool:
@@ -986,7 +1256,77 @@ def validate_url_version(path: str, url: str, version: str) -> None:
         )
 
 
-def validate_formula(path: str, verify_sha: bool = False) -> int:
+def validate_test_block(
+    path: str,
+    test_block: str,
+    bin_name: str,
+    version: str,
+    expected_manpages: list[str],
+) -> None:
+    """Validate that test do exercises --version on the installed binary and checks man1 pages."""
+    active_lines = [
+        _strip_ruby_comment(raw_line)
+        for raw_line in test_block.splitlines()
+        if _strip_ruby_comment(raw_line).strip()
+    ]
+    active_code = "\n".join(active_lines)
+
+    has_version_ref = bool(
+        re.search(rf"(?<!\d){re.escape(version)}(?!\d)", active_code)
+        or re.search(r"\bversion\.to_s\b|#\{version\}", active_code)
+    )
+    assert has_version_ref, (
+        f"{path}: test do block does not reference declared version '{version}'"
+    )
+
+    escaped_bin = re.escape(bin_name)
+    has_version_cmd = any(
+        re.search(r"--version\b", line)
+        and (
+            re.search(rf"#\{{bin\}}/{escaped_bin}\b", line)
+            or re.search(rf'\bbin\s*/\s*(["\']){escaped_bin}\1', line)
+        )
+        for line in active_lines
+    )
+    assert has_version_cmd, (
+        f"{path}: test do block must execute '{bin_name} --version' via bin"
+    )
+
+    for man_relpath in expected_manpages:
+        man_basename = posixpath.basename(man_relpath)
+        assert has_man1_test_assertion(test_block, man_basename), (
+            f'{path}: test do block must assert man1/"{man_basename}" exists '
+            f'(declared via man1.install "{man_relpath}")'
+        )
+
+
+def _fetch_verified_archive(
+    path: str,
+    branch: PlatformArtifact,
+    downloaded_cache: dict[str, bytes],
+) -> tuple[bytes, bool]:
+    """Download or retrieve a cached release archive and verify its exact SHA-256."""
+    if branch.url in downloaded_cache:
+        return downloaded_cache[branch.url], True
+
+    data = download_artifact(branch.url)
+    got_sha = hashlib.sha256(data).hexdigest()
+    if got_sha != branch.sha256:
+        raise AssertionError(
+            f"{path}: SHA-256 mismatch for {branch.url}: "
+            f"got {got_sha}, expected {branch.sha256}"
+        )
+    downloaded_cache[branch.url] = data
+    return data, False
+
+
+def validate_formula(
+    path: str,
+    verify_sha: bool = False,
+    *,
+    verify_manpages: bool = False,
+    downloaded_cache: dict[str, bytes] | None = None,
+) -> int:
     with open(path, encoding="utf-8") as fh:
         text = fh.read()
 
@@ -1007,22 +1347,14 @@ def validate_formula(path: str, verify_sha: bool = False) -> int:
 
     extract_bin_installs(path, install_block, bin_name)
     expected_manpages = extract_man1_installs(path, install_block, bin_name)
+    if verify_manpages:
+        assert expected_manpages, (
+            f"{path}: def install must declare man1.install for '{bin_name}.1'"
+        )
 
     test_block = extract_ruby_block(text, r"^\s*test\s+do\b")
     assert test_block is not None, f"{path}: missing or unclosed test do block"
-    has_version_ref = bool(
-        re.search(rf"(?<!\d){re.escape(version)}(?!\d)", test_block)
-        or re.search(r"\bversion\.to_s\b|#\{version\}", test_block)
-    )
-    assert has_version_ref, (
-        f"{path}: test do block does not reference declared version '{version}'"
-    )
-    for man_relpath in expected_manpages:
-        man_basename = posixpath.basename(man_relpath)
-        assert has_man1_test_assertion(test_block, man_basename), (
-            f'{path}: test do block must assert man1/"{man_basename}" exists '
-            f'(declared via man1.install "{man_relpath}")'
-        )
+    validate_test_block(path, test_block, bin_name, version, expected_manpages)
 
     validate_platform_block(
         path, "on_macos", extract_ruby_block(text, r"^\s*on_macos\s+do\b")
@@ -1051,33 +1383,66 @@ def validate_formula(path: str, verify_sha: bool = False) -> int:
     )
     validate_branch_alignment(path, text, branches)
 
-    downloaded_cache: dict[str, bytes] = {}
+    cache = downloaded_cache if downloaded_cache is not None else {}
+    groff_unavailable_noted = False
     for branch in branches:
         validate_url_version(path, branch.url, version)
         if verify_sha:
-            if branch.url not in downloaded_cache:
-                data = download_artifact(branch.url)
-                got_sha = hashlib.sha256(data).hexdigest()
-                if got_sha != branch.sha256:
-                    raise AssertionError(
-                        f"{path}: SHA-256 mismatch for {branch.url}: "
-                        f"got {got_sha}, expected {branch.sha256}"
-                    )
-                downloaded_cache[branch.url] = data
+            data, was_cached = _fetch_verified_archive(path, branch, cache)
+            if not was_cached:
                 print(
                     f"  OK {path} [{branch.os_name}/{branch.arch}]: "
-                    f"{branch.url} ({len(data)} bytes, sha256={got_sha[:12]}...)"
+                    f"{branch.url} ({len(data)} bytes, sha256={branch.sha256[:12]}...)"
                 )
-            else:
-                data = downloaded_cache[branch.url]
 
-            validate_archive_bytes(
+            statuses = validate_archive_bytes(
                 data,
                 binary_name=bin_name,
                 branch=branch,
                 context=f"{path} [{branch.os_name}/{branch.arch}]",
                 expected_manpages=expected_manpages,
+                verify_manpages=verify_manpages,
             )
+            if "groff-unavailable" in statuses and not groff_unavailable_noted:
+                print(
+                    "  NOTE: groff not installed; ran UTF-8, .TH, and .SH man(1) checks only."
+                )
+                groff_unavailable_noted = True
+
+    if verify_manpages and not verify_sha:
+        prebuilt_branches = [b for b in branches if not b.is_source_archive]
+        assert prebuilt_branches, (
+            f"{path}: no prebuilt archive branch found to verify manpages"
+        )
+        chosen = prebuilt_branches[0]
+        try:
+            host_os, host_arch = detect_host_platform()
+        except AssertionError:
+            host_os, host_arch = "", ""
+        for candidate in prebuilt_branches:
+            if candidate.os_name == host_os and candidate.arch == host_arch:
+                chosen = candidate
+                break
+
+        data, _ = _fetch_verified_archive(path, chosen, cache)
+        is_zip = urllib.parse.urlparse(chosen.url).path.lower().endswith(".zip")
+        statuses = validate_archive_manpages(
+            data,
+            expected_manpages=expected_manpages,
+            binary_name=bin_name,
+            context=f"{path} [{chosen.os_name}/{chosen.arch}]",
+            is_zip=is_zip,
+        )
+        mode_label = (
+            "groff-ok"
+            if all(s == "groff-ok" for s in statuses)
+            else "structural-only (groff not installed)"
+        )
+        print(
+            f"  MAN {path} [{chosen.os_name}/{chosen.arch}]: "
+            f"{', '.join(expected_manpages)} ({mode_label})"
+        )
+
     return len(pairs)
 
 
@@ -1094,18 +1459,36 @@ def detect_host_platform() -> tuple[str, str]:
     return host_os, host_arch
 
 
-def smoke_test_native(formula_dir: str = "Formula") -> int:
-    """Download, verify, and execute every prebuilt formula matching the host OS/arch."""
+def smoke_test_native(
+    formula_dir: str = "Formula",
+    *,
+    verify_manpages: bool = True,
+    downloaded_cache: dict[str, bytes] | None = None,
+) -> int:
+    """Download (or reuse cached), verify binary + manpages, and execute native prebuilt formulas."""
     host_os, host_arch = detect_host_platform()
     formulas = sorted(glob.glob(os.path.join(formula_dir, "*.rb")))
     assert formulas, f"No formulas found in {os.path.join(formula_dir, '*.rb')}"
 
+    cache = downloaded_cache if downloaded_cache is not None else {}
+    groff_unavailable_noted = False
     tested = 0
     for path in formulas:
         with open(path, encoding="utf-8") as fh:
             text = fh.read()
         name = formula_name(path)
         version = extract_version(path, text)
+        install_block = extract_ruby_block(text, r"^\s*def\s+install\b")
+        expected_manpages = (
+            extract_man1_installs(path, install_block, name)
+            if install_block is not None
+            else []
+        )
+        if verify_manpages:
+            assert expected_manpages, (
+                f"{path}: def install must declare man1.install for '{name}.1'"
+            )
+
         branches = parse_platform_branches(text)
         branch = next(
             (b for b in branches if b.os_name == host_os and b.arch == host_arch),
@@ -1121,18 +1504,20 @@ def smoke_test_native(formula_dir: str = "Formula") -> int:
             )
             continue
 
-        data = download_artifact(branch.url)
-        got_sha = hashlib.sha256(data).hexdigest()
-        assert got_sha == branch.sha256, (
-            f"{path}: SHA-256 mismatch for {branch.url}: "
-            f"got {got_sha}, expected {branch.sha256}"
-        )
-        validate_archive_bytes(
+        data, _ = _fetch_verified_archive(path, branch, cache)
+        statuses = validate_archive_bytes(
             data,
             binary_name=name,
             branch=branch,
             context=f"{path} [{host_os}/{host_arch}]",
+            expected_manpages=expected_manpages,
+            verify_manpages=verify_manpages,
         )
+        if "groff-unavailable" in statuses and not groff_unavailable_noted:
+            print(
+                "NOTE: groff not installed; ran UTF-8, .TH, and .SH man(1) checks only."
+            )
+            groff_unavailable_noted = True
 
         with tempfile.TemporaryDirectory(prefix=f"smoke-{name}-") as tmp_dir:
             with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tar:
@@ -1160,9 +1545,16 @@ def smoke_test_native(formula_dir: str = "Formula") -> int:
                 f"{path}: '{name} --version' output {proc.stdout!r} "
                 f"did not contain version {version!r}"
             )
+            man_note = ""
+            if verify_manpages and statuses:
+                man_note = (
+                    " [man1 groff-ok]"
+                    if all(s == "groff-ok" for s in statuses)
+                    else " [man1 structural-ok]"
+                )
             print(
                 f"PASS {name:12s} {version} ({host_os}/{host_arch}): "
-                f"{proc.stdout.strip()}"
+                f"{proc.stdout.strip()}{man_note}"
             )
             tested += 1
 
@@ -1310,15 +1702,24 @@ def validate_tap(
     formula_dir: str = "Formula",
     readme_path: str | None = "README.md",
     verify_sha: bool = False,
+    *,
+    verify_manpages: bool = False,
+    downloaded_cache: dict[str, bytes] | None = None,
 ) -> tuple[int, int]:
     formulas = sorted(glob.glob(os.path.join(formula_dir, "*.rb")))
     if not formulas:
         raise AssertionError(f"No formulas found in {os.path.join(formula_dir, '*.rb')}")
 
+    cache = downloaded_cache if downloaded_cache is not None else {}
     total_pairs = 0
     formula_versions: dict[str, str] = {}
     for path in formulas:
-        total_pairs += validate_formula(path, verify_sha=verify_sha)
+        total_pairs += validate_formula(
+            path,
+            verify_sha=verify_sha,
+            verify_manpages=verify_manpages,
+            downloaded_cache=cache,
+        )
         with open(path, encoding="utf-8") as fh:
             formula_versions[formula_name(path)] = extract_version(path, fh.read())
 
@@ -1336,9 +1737,14 @@ def main(argv: list[str] | None = None) -> int:
         help="Download each unique release URL, verify SHA-256, tar safety, and binary headers.",
     )
     parser.add_argument(
+        "--verify-manpages",
+        action="store_true",
+        help="Verify declared man1.install man(1) pages inside release archives (UTF-8, .TH/.SH structure, and groff -man -ww -z when installed).",
+    )
+    parser.add_argument(
         "--smoke-native",
         action="store_true",
-        help="Download, verify, and execute every prebuilt formula matching the host OS/arch.",
+        help="Download, verify (including bundled manpages), and execute every prebuilt formula matching the host OS/arch.",
     )
     parser.add_argument(
         "--formula-dir",
@@ -1358,8 +1764,18 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
-        if args.smoke_native and not args.verify_sha and not args.check_readme:
-            tested = smoke_test_native(formula_dir=args.formula_dir)
+        downloaded_cache: dict[str, bytes] = {}
+        if (
+            args.smoke_native
+            and not args.verify_sha
+            and not args.check_readme
+            and not args.verify_manpages
+        ):
+            tested = smoke_test_native(
+                formula_dir=args.formula_dir,
+                verify_manpages=True,
+                downloaded_cache=downloaded_cache,
+            )
             print(f"Native smoke test passed for {tested} prebuilt formula(s).")
             return 0
 
@@ -1367,13 +1783,19 @@ def main(argv: list[str] | None = None) -> int:
             formula_dir=args.formula_dir,
             readme_path=args.readme,
             verify_sha=args.verify_sha,
+            verify_manpages=args.verify_manpages,
+            downloaded_cache=downloaded_cache,
         )
         print(
             f"Validated {formula_count} formula(s), {total_pairs} artifact entry/entries, "
             f"and {args.readme} 1:1 sync."
         )
         if args.smoke_native:
-            tested = smoke_test_native(formula_dir=args.formula_dir)
+            tested = smoke_test_native(
+                formula_dir=args.formula_dir,
+                verify_manpages=True,
+                downloaded_cache=downloaded_cache,
+            )
             print(f"Native smoke test passed for {tested} prebuilt formula(s).")
     except (AssertionError, urllib.error.URLError, TimeoutError, OSError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

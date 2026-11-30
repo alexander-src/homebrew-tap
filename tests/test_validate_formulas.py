@@ -7,12 +7,15 @@ import json
 import os
 import pathlib
 import re
+import shutil
 import struct
+import subprocess
 import sys
 import tarfile
 import tempfile
 import unittest
 import urllib.error
+import zipfile
 from contextlib import redirect_stderr, redirect_stdout
 from email.message import Message
 from typing import Self
@@ -131,6 +134,27 @@ def make_targz_bytes(files: dict[str, bytes]) -> bytes:
             info.mode = 0o755
             tar.addfile(info, io.BytesIO(data))
     return buf.getvalue()
+
+
+def make_zip_bytes(files: dict[str, bytes]) -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, mode="w") as zf:
+        for name, data in files.items():
+            zf.writestr(name, data)
+    return buf.getvalue()
+
+
+def make_valid_manpage(name: str = "demo-tool", version: str = "1.0.0") -> bytes:
+    escaped = name.upper().replace("-", r"\-")
+    lower_escaped = name.replace("-", r"\-")
+    return (
+        f'.TH {escaped} 1 "2026-11-30" "{lower_escaped} {version}" "User Commands"\n'
+        ".SH NAME\n"
+        f"{lower_escaped} \\- synthetic test CLI\n"
+        ".SH SYNOPSIS\n"
+        f".B {lower_escaped}\n"
+        "[OPTIONS]\n"
+    ).encode()
 
 
 class _FakeResponse:
@@ -2000,9 +2024,17 @@ end
             rc = validate_formulas.main(["--verify-sha", "--smoke-native"])
         self.assertEqual(rc, 0)
         m_val.assert_called_once_with(
-            formula_dir="Formula", readme_path="README.md", verify_sha=True
+            formula_dir="Formula",
+            readme_path="README.md",
+            verify_sha=True,
+            verify_manpages=False,
+            downloaded_cache={},
         )
-        m_smoke.assert_called_once_with(formula_dir="Formula")
+        m_smoke.assert_called_once_with(
+            formula_dir="Formula",
+            verify_manpages=True,
+            downloaded_cache={},
+        )
 
         with (
             mock.patch.object(validate_formulas, "validate_tap", return_value=(4, 16)) as m_val2,
@@ -2012,19 +2044,33 @@ end
             rc2 = validate_formulas.main(["--smoke-native"])
         self.assertEqual(rc2, 0)
         m_val2.assert_not_called()
-        m_smoke2.assert_called_once_with(formula_dir="Formula")
+        m_smoke2.assert_called_once_with(
+            formula_dir="Formula",
+            verify_manpages=True,
+            downloaded_cache={},
+        )
 
         with (
             mock.patch.object(validate_formulas, "validate_tap", return_value=(4, 16)) as m_val3,
             mock.patch.object(validate_formulas, "smoke_test_native", return_value=4) as m_smoke3,
             redirect_stdout(io.StringIO()),
         ):
-            rc3 = validate_formulas.main(["--check-readme", "--smoke-native"])
+            rc3 = validate_formulas.main(
+                ["--check-readme", "--verify-manpages", "--smoke-native"]
+            )
         self.assertEqual(rc3, 0)
         m_val3.assert_called_once_with(
-            formula_dir="Formula", readme_path="README.md", verify_sha=False
+            formula_dir="Formula",
+            readme_path="README.md",
+            verify_sha=False,
+            verify_manpages=True,
+            downloaded_cache={},
         )
-        m_smoke3.assert_called_once_with(formula_dir="Formula")
+        m_smoke3.assert_called_once_with(
+            formula_dir="Formula",
+            verify_manpages=True,
+            downloaded_cache={},
+        )
 
     def test_strict_desc_audit_rules(self) -> None:
         # Exactly 80 characters, starts uppercase, no trailing period, no article, no formula name.
@@ -2192,6 +2238,265 @@ end
                 AssertionError, r"stale version 'v0\.4\.0' on 'alpha' row \(expected '0\.5\.0'\)"
             ):
                 validate_formulas.validate_tap(formula_dir, readme_path)
+
+    def test_validate_manpage_bytes_structure_placeholders_and_groff(self) -> None:
+        valid = make_valid_manpage("demo-tool", "1.2.3")
+        status = validate_formulas.validate_manpage_bytes(valid, "demo-tool", "ctx")
+        if shutil.which("groff"):
+            self.assertEqual(status, "groff-ok")
+        else:
+            self.assertEqual(status, "groff-unavailable")
+
+        # Graceful fallback when groff is not installed on PATH.
+        with mock.patch("shutil.which", return_value=None):
+            fallback_status = validate_formulas.validate_manpage_bytes(
+                valid, "demo-tool", "ctx"
+            )
+        self.assertEqual(fallback_status, "groff-unavailable")
+
+        # Quoted .SH headings and leading comments pass cleanly.
+        quoted = (
+            b'.\\" generated manpage\n'
+            b'.TH DEMO\\-TOOL 1 "" "demo\\-tool 1.0.0"\n'
+            b'.SH "NAME"\n'
+            b"demo\\-tool \\- quoted heading test\n"
+            b'.SH "SYNOPSIS"\n'
+            b".B demo\\-tool\n"
+        )
+        validate_formulas.validate_manpage_bytes(quoted, "demo-tool", "ctx", run_groff=False)
+
+        bad_cases: list[tuple[bytes, str]] = [
+            (b"", r"manpage is empty"),
+            (b"\xff\xfe.TH DEMO 1\n", r"not valid UTF-8"),
+            (b".TH DEMO 1\x00\n.SH NAME\nx\n.SH SYNOPSIS\ny\n", r"NUL byte"),
+            (b".SH NAME\ndemo \\- missing TH\n.SH SYNOPSIS\ndemo\n", r"must start with a '\.TH"),
+            (b".TH OTHER 1\n.SH NAME\nx\n.SH SYNOPSIS\ny\n", r"does not match expected binary"),
+            (b".TH DEMO-TOOL 3\n.SH NAME\nx\n.SH SYNOPSIS\ny\n", r"section must be '1'"),
+            (b'.TH DEMO-TOOL 1 "unclosed\n.SH NAME\nx\n.SH SYNOPSIS\ny\n', r"unclosed double quote"),
+            (b".TH DEMO-TOOL 1\n.SH SYNOPSIS\n.B demo\n", r"missing required '\.SH NAME'"),
+            (b".TH DEMO-TOOL 1\n.SH NAME\n.SH SYNOPSIS\n.B demo\n", r"'\.SH NAME' section has no body"),
+            (b".TH DEMO-TOOL 1\n.SH NAME\ndemo \\- no synopsis\n", r"missing required '\.SH SYNOPSIS'"),
+            (
+                valid + b"Version {{VERSION}} placeholder\n",
+                r"raw template placeholder '\{\{VERSION\}\}'",
+            ),
+            (
+                valid + b"Built from @@TAG@@\n",
+                r"raw template placeholder '@@TAG@@'",
+            ),
+            (valid + b".\n", r"lone '\.' broken roff macro"),
+            (valid + b".SH\n", r"empty \.SH heading"),
+        ]
+        for payload, pattern in bad_cases:
+            with self.subTest(pattern=pattern), self.assertRaisesRegex(AssertionError, pattern):
+                validate_formulas.validate_manpage_bytes(
+                    payload, "demo-tool", "ctx", run_groff=False
+                )
+
+        # Verify groff -Tutf8 -man -ww -z catches undefined macros and bad escapes.
+        if shutil.which("groff"):
+            bad_macro = valid + b".NO_SUCH_ROFF_MACRO arg\n"
+            with self.assertRaisesRegex(AssertionError, r"groff reported roff warning/error"):
+                validate_formulas.validate_manpage_bytes(bad_macro, "demo-tool", "ctx")
+
+            bad_escape = valid + b"\\fZbad font escape\n"
+            with self.assertRaisesRegex(AssertionError, r"groff reported roff warning/error"):
+                validate_formulas.validate_manpage_bytes(bad_escape, "demo-tool", "ctx")
+
+    def test_validate_archive_manpages_targz_and_zip_and_missing(self) -> None:
+        valid_man = make_valid_manpage("demo-tool", "0.2.0")
+
+        # Valid .tar.gz with single top-level wrapper dir.
+        good_tar = make_targz_bytes(
+            {
+                "demo-tool-v0.2.0-x86_64-unknown-linux-gnu/demo-tool": make_elf64_header(62),
+                "demo-tool-v0.2.0-x86_64-unknown-linux-gnu/demo-tool.1": valid_man,
+            }
+        )
+        statuses_tar = validate_formulas.validate_archive_manpages(
+            good_tar, ["demo-tool.1"], "demo-tool", "tar-ctx"
+        )
+        self.assertEqual(len(statuses_tar), 1)
+
+        # Missing manpage in .tar.gz fails.
+        missing_tar = make_targz_bytes(
+            {"demo-tool-v0.2.0/demo-tool": make_elf64_header(62)}
+        )
+        with self.assertRaisesRegex(
+            AssertionError, r"does not contain declared manpage 'demo-tool\.1'"
+        ):
+            validate_formulas.validate_archive_manpages(
+                missing_tar, ["demo-tool.1"], "demo-tool", "tar-ctx"
+            )
+
+        # Valid .zip with single top-level wrapper dir.
+        good_zip = make_zip_bytes(
+            {
+                "demo-tool-v0.2.0-x86_64-pc-windows-msvc/demo-tool.exe": b"MZ\x00" * 10,
+                "demo-tool-v0.2.0-x86_64-pc-windows-msvc/demo-tool.1": valid_man,
+            }
+        )
+        statuses_zip = validate_formulas.validate_archive_manpages(
+            good_zip, ["demo-tool.1"], "demo-tool", "zip-ctx", is_zip=True
+        )
+        self.assertEqual(len(statuses_zip), 1)
+
+        # Missing manpage in .zip fails.
+        missing_zip = make_zip_bytes({"demo-tool-v0.2.0/demo-tool.exe": b"MZ\x00"})
+        with self.assertRaisesRegex(
+            AssertionError, r"zip archive does not contain declared manpage 'demo-tool\.1'"
+        ):
+            validate_formulas.validate_archive_manpages(
+                missing_zip, ["demo-tool.1"], "demo-tool", "zip-ctx", is_zip=True
+            )
+
+        # Zip path traversal is rejected.
+        evil_zip = make_zip_bytes({"../demo-tool.1": valid_man})
+        with self.assertRaisesRegex(AssertionError, r"unsafe zip archive member path"):
+            validate_formulas.validate_archive_manpages(
+                evil_zip, ["demo-tool.1"], "demo-tool", "zip-ctx", is_zip=True
+            )
+
+    def test_verify_manpages_requires_man1_install_and_reuses_download_cache(self) -> None:
+        # Formula missing man1.install is rejected under verify_manpages=True.
+        no_man = make_valid_formula(version="0.2.0")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "demo-tool.rb")
+            pathlib.Path(path).write_text(no_man, encoding="utf-8")
+            with self.assertRaisesRegex(
+                AssertionError, r"def install must declare man1\.install for 'demo-tool\.1'"
+            ):
+                validate_formulas.validate_formula(path, verify_manpages=True)
+
+        # test do missing --version execution is rejected even offline.
+        no_ver_cmd = make_valid_formula(version="0.2.0").replace(
+            'assert_match "demo-tool 0.2.0", shell_output("#{bin}/demo-tool --version")',
+            'assert_match "0.2.0", "0.2.0"',
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "demo-tool.rb")
+            pathlib.Path(path).write_text(no_ver_cmd, encoding="utf-8")
+            with self.assertRaisesRegex(
+                AssertionError, r"test do block must execute 'demo-tool --version' via bin"
+            ):
+                validate_formulas.validate_formula(path)
+
+        # Verify shared download_cache avoids double downloads between validate_tap and smoke_test_native.
+        valid_man = make_valid_manpage("demo-tool", "0.2.0")
+        mac_arm_url = "https://github.com/alexander-src/demo-tool/releases/download/v0.2.0/demo-tool-v0.2.0-aarch64-apple-darwin.tar.gz"
+        mac_x64_url = "https://github.com/alexander-src/demo-tool/releases/download/v0.2.0/demo-tool-v0.2.0-x86_64-apple-darwin.tar.gz"
+        lin_x64_url = "https://github.com/alexander-src/demo-tool/releases/download/v0.2.0/demo-tool-v0.2.0-x86_64-unknown-linux-gnu.tar.gz"
+        lin_arm_url = "https://github.com/alexander-src/demo-tool/releases/download/v0.2.0/demo-tool-v0.2.0-aarch64-unknown-linux-gnu.tar.gz"
+        blobs = {
+            mac_arm_url: make_targz_bytes(
+                {
+                    "demo-tool-v0.2.0-mac-arm/demo-tool": make_macho64_header(0x0100000C),
+                    "demo-tool-v0.2.0-mac-arm/demo-tool.1": valid_man,
+                }
+            ),
+            mac_x64_url: make_targz_bytes(
+                {
+                    "demo-tool-v0.2.0-mac-x64/demo-tool": make_macho64_header(0x01000007),
+                    "demo-tool-v0.2.0-mac-x64/demo-tool.1": valid_man,
+                }
+            ),
+            lin_x64_url: make_targz_bytes(
+                {
+                    "demo-tool-v0.2.0-lin-x64/demo-tool": make_elf64_header(62),
+                    "demo-tool-v0.2.0-lin-x64/demo-tool.1": valid_man,
+                }
+            ),
+            lin_arm_url: make_targz_bytes(
+                {
+                    "demo-tool-v0.2.0-lin-arm/demo-tool": make_elf64_header(183),
+                    "demo-tool-v0.2.0-lin-arm/demo-tool.1": valid_man,
+                }
+            ),
+        }
+        digests = {u: hashlib.sha256(b).hexdigest() for u, b in blobs.items()}
+        formula_src = f'''class DemoTool < Formula
+  desc "Compact synthetic CLI for manpage and cache tests"
+  homepage "https://github.com/alexander-src/demo-tool"
+  version "0.2.0"
+  license "MIT"
+
+  on_macos do
+    if Hardware::CPU.arm?
+      url "{mac_arm_url}"
+      sha256 "{digests[mac_arm_url]}"
+    else
+      url "{mac_x64_url}"
+      sha256 "{digests[mac_x64_url]}"
+    end
+  end
+
+  on_linux do
+    if Hardware::CPU.intel?
+      url "{lin_x64_url}"
+      sha256 "{digests[lin_x64_url]}"
+    else
+      url "{lin_arm_url}"
+      sha256 "{digests[lin_arm_url]}"
+    end
+  end
+
+  def install
+    bin.install "demo-tool"
+    man1.install "demo-tool.1"
+  end
+
+  test do
+    assert_match "demo-tool 0.2.0", shell_output("#{{bin}}/demo-tool --version")
+    assert_predicate man1/"demo-tool.1", :exist?
+  end
+end
+'''
+        called_urls: list[str] = []
+
+        def fake_download(url: str) -> bytes:
+            called_urls.append(url)
+            return blobs[url]
+
+        def fake_run(cmd: list[str], **kwargs: object) -> mock.Mock:
+            if kwargs.get("text"):
+                return mock.Mock(returncode=0, stdout="demo-tool 0.2.0\n", stderr="")
+            return mock.Mock(returncode=0, stdout=b"", stderr=b"")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            formula_dir = os.path.join(tmp, "Formula")
+            os.makedirs(formula_dir)
+            pathlib.Path(os.path.join(formula_dir, "demo-tool.rb")).write_text(
+                formula_src, encoding="utf-8"
+            )
+            readme_path = os.path.join(tmp, "README.md")
+            pathlib.Path(readme_path).write_text(
+                make_readme([("demo-tool", "0.2.0")]), encoding="utf-8"
+            )
+
+            with (
+                mock.patch.object(validate_formulas, "download_artifact", side_effect=fake_download),
+                mock.patch.object(
+                    validate_formulas, "detect_host_platform", return_value=("linux", "x86_64")
+                ),
+                mock.patch.object(subprocess, "run", side_effect=fake_run) as m_run,
+                redirect_stdout(io.StringIO()),
+            ):
+                rc = validate_formulas.main(
+                    [
+                        "--formula-dir",
+                        formula_dir,
+                        "--readme",
+                        readme_path,
+                        "--check-readme",
+                        "--verify-sha",
+                        "--verify-manpages",
+                        "--smoke-native",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            # Only 4 downloads total across validate_tap + smoke_test_native (zero double downloads).
+            self.assertEqual(len(called_urls), 4)
+            self.assertTrue(m_run.called)
 
 
 if __name__ == "__main__":
