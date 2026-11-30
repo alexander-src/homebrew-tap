@@ -1,26 +1,26 @@
 class Convto < Formula
   desc "Zero-dependency Rust CLI file converter and size-optimizing shrinker"
   homepage "https://github.com/alexander-src/convto"
-  version "0.6.0"
+  version "0.7.0"
   license "MIT"
 
   on_macos do
     if Hardware::CPU.arm?
-      url "https://github.com/alexander-src/convto/releases/download/v0.6.0/convto-v0.6.0-aarch64-apple-darwin.tar.gz"
-      sha256 "cb1ba852299593be050ea6fc5f038c85728d1ad34c9b8541521956e86243d7d6"
+      url "https://github.com/alexander-src/convto/releases/download/v0.7.0/convto-v0.7.0-aarch64-apple-darwin.tar.gz"
+      sha256 "c43d0666ec22c5007a08b0d785f96f281c3c3142fcb3a42332c6f350dd3c3850"
     else
-      url "https://github.com/alexander-src/convto/releases/download/v0.6.0/convto-v0.6.0-x86_64-apple-darwin.tar.gz"
-      sha256 "945ab3406b690c6714db23ed5319c8e312364fd63331bb402b73dd2ef4375281"
+      url "https://github.com/alexander-src/convto/releases/download/v0.7.0/convto-v0.7.0-x86_64-apple-darwin.tar.gz"
+      sha256 "be17c48a83c868807b2a10f46a469dbff23ce7993a1204448dfdd9692d3c0c27"
     end
   end
 
   on_linux do
     if Hardware::CPU.intel?
-      url "https://github.com/alexander-src/convto/releases/download/v0.6.0/convto-v0.6.0-x86_64-unknown-linux-gnu.tar.gz"
-      sha256 "a7a45d2e62f705638c0c991b5097f9fe806ecef1ef8bb7284f2af65b0cef94b4"
+      url "https://github.com/alexander-src/convto/releases/download/v0.7.0/convto-v0.7.0-x86_64-unknown-linux-gnu.tar.gz"
+      sha256 "ea867708f4ba5bdd3a4bfad920d77d852d595f56f6eeb53078776a93d3637453"
     else
-      url "https://github.com/alexander-src/convto/releases/download/v0.6.0/convto-v0.6.0-aarch64-unknown-linux-gnu.tar.gz"
-      sha256 "eb2aa2d3c80a50a624949882b9ed5fa62fd96584106691a46c33eca7bb5e4733"
+      url "https://github.com/alexander-src/convto/releases/download/v0.7.0/convto-v0.7.0-aarch64-unknown-linux-gnu.tar.gz"
+      sha256 "15fc2eaea0b244c3f5d96d99e83bad83349817f9ac080306c4bb3335f7bbe2b2"
     end
   end
 
@@ -30,7 +30,7 @@ class Convto < Formula
   end
 
   test do
-    assert_match "convto 0.6.0", shell_output("#{bin}/convto --version")
+    assert_match "convto 0.7.0", shell_output("#{bin}/convto --version")
     assert_predicate man1/"convto.1", :exist?
     (testpath/"sample.json").write('{"tool":"convto"}')
     system bin/"convto", "yaml", testpath/"sample.json"
