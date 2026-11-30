@@ -6,7 +6,9 @@ import io
 import json
 import os
 import pathlib
+import struct
 import sys
+import tarfile
 import tempfile
 import unittest
 import urllib.error
@@ -97,6 +99,37 @@ def make_readme(rows: list[tuple[str, str]]) -> str:
         lines.append(f"| `{name}` | `{version}` | macOS + Linux | Demo tool |")
     lines.append("")
     return "\n".join(lines)
+
+
+def make_elf64_header(e_machine: int, ei_class: int = 2, little_endian: bool = True) -> bytes:
+    ei_data = 1 if little_endian else 2
+    endian = "<" if little_endian else ">"
+    ident = b"\x7fELF" + bytes([ei_class, ei_data, 1]) + b"\x00" * 9
+    return ident + struct.pack(f"{endian}HH", 2, e_machine) + b"\x00" * 44
+
+
+def make_macho64_header(cputype: int, little_endian: bool = True) -> bytes:
+    if little_endian:
+        return struct.pack("<II", 0xFEEDFACF, cputype) + b"\x00" * 24
+    return struct.pack(">II", 0xFEEDFACF, cputype) + b"\x00" * 24
+
+
+def make_fat_macho_header(cputypes: list[int]) -> bytes:
+    parts = [struct.pack(">II", 0xCAFEBABE, len(cputypes))]
+    for cputype in cputypes:
+        parts.append(struct.pack(">IIIII", cputype, 0, 0x1000, 0x100, 12))
+    return b"".join(parts)
+
+
+def make_targz_bytes(files: dict[str, bytes]) -> bytes:
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+        for name, data in files.items():
+            info = tarfile.TarInfo(name=name)
+            info.size = len(data)
+            info.mode = 0o755
+            tar.addfile(info, io.BytesIO(data))
+    return buf.getvalue()
 
 
 class _FakeResponse:
@@ -340,9 +373,15 @@ end
 
     def test_verify_sha_mocked_dedup_and_mismatch(self) -> None:
         blobs = {
-            "https://github.com/alexander-src/demo-tool/releases/download/v0.2.0/demo-tool-v0.2.0-aarch64-apple-darwin.tar.gz": b"mac-arm",
-            "https://github.com/alexander-src/demo-tool/archive/refs/tags/v0.2.0.tar.gz": b"src-tar",
-            "https://github.com/alexander-src/demo-tool/releases/download/v0.2.0/demo-tool-v0.2.0-x86_64-unknown-linux-gnu.tar.gz": b"lin-x64",
+            "https://github.com/alexander-src/demo-tool/releases/download/v0.2.0/demo-tool-v0.2.0-aarch64-apple-darwin.tar.gz": make_targz_bytes(
+                {"demo-tool-v0.2.0-aarch64-apple-darwin/demo-tool": make_macho64_header(0x0100000C)}
+            ),
+            "https://github.com/alexander-src/demo-tool/archive/refs/tags/v0.2.0.tar.gz": make_targz_bytes(
+                {"demo-tool-0.2.0/Cargo.toml": b'[package]\nname = "demo-tool"\n'}
+            ),
+            "https://github.com/alexander-src/demo-tool/releases/download/v0.2.0/demo-tool-v0.2.0-x86_64-unknown-linux-gnu.tar.gz": make_targz_bytes(
+                {"demo-tool-v0.2.0-x86_64-unknown-linux-gnu/demo-tool": make_elf64_header(62)}
+            ),
         }
         digests = {u: hashlib.sha256(b).hexdigest() for u, b in blobs.items()}
         src_url = "https://github.com/alexander-src/demo-tool/archive/refs/tags/v0.2.0.tar.gz"
@@ -382,6 +421,270 @@ end
                 self.assertRaisesRegex(AssertionError, r"SHA-256 mismatch"),
             ):
                 validate_formulas.validate_formula(path, verify_sha=True)
+
+    def test_rejects_swapped_arch_urls(self) -> None:
+        # Put x86_64 macOS URL into the arm? branch.
+        swapped_macos = make_valid_formula().replace(
+            "demo-tool-v0.2.0-aarch64-apple-darwin.tar.gz",
+            "demo-tool-v0.2.0-x86_64-apple-darwin.tar.gz",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self._write_formula(tmp, "demo-tool.rb", swapped_macos)
+            with self.assertRaisesRegex(
+                AssertionError, r"\(macos, arm64\) branch uses x86_64 url"
+            ):
+                validate_formulas.validate_formula(path)
+
+        # Put aarch64 Linux URL into the intel? branch.
+        swapped_linux = make_valid_formula().replace(
+            "demo-tool-v0.2.0-x86_64-unknown-linux-gnu.tar.gz",
+            "demo-tool-v0.2.0-aarch64-unknown-linux-gnu.tar.gz",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self._write_formula(tmp, "demo-tool.rb", swapped_linux)
+            with self.assertRaisesRegex(
+                AssertionError, r"\(linux, x86_64\) branch uses arm64 url"
+            ):
+                validate_formulas.validate_formula(path)
+
+    def test_rejects_wrong_os_url_in_branch(self) -> None:
+        # Put Linux arm64 URL inside on_macos arm? branch.
+        wrong_os = make_valid_formula().replace(
+            "demo-tool-v0.2.0-aarch64-apple-darwin.tar.gz",
+            "demo-tool-v0.2.0-aarch64-unknown-linux-gnu.tar.gz",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self._write_formula(tmp, "demo-tool.rb", wrong_os)
+            with self.assertRaisesRegex(
+                AssertionError, r"\(macos, arm64\) branch uses linux url"
+            ):
+                validate_formulas.validate_formula(path)
+
+        # Put macOS x86_64 URL inside on_linux intel? branch.
+        wrong_os_linux = make_valid_formula().replace(
+            "demo-tool-v0.2.0-x86_64-unknown-linux-gnu.tar.gz",
+            "demo-tool-v0.2.0-x86_64-apple-darwin.tar.gz",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self._write_formula(tmp, "demo-tool.rb", wrong_os_linux)
+            with self.assertRaisesRegex(
+                AssertionError, r"\(linux, x86_64\) branch uses macos url"
+            ):
+                validate_formulas.validate_formula(path)
+
+    def test_rejects_missing_or_stray_rust_build_dep(self) -> None:
+        # Missing depends_on "rust" => :build in a source-fallback branch.
+        missing_rust = make_valid_formula().replace('      depends_on "rust" => :build\n', "", 1)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self._write_formula(tmp, "demo-tool.rb", missing_rust)
+            with self.assertRaisesRegex(
+                AssertionError, r'missing \'depends_on "rust" => :build\''
+            ):
+                validate_formulas.validate_formula(path)
+
+        # Stray depends_on "rust" => :build inside a prebuilt branch.
+        stray_branch_rust = make_valid_formula().replace(
+            f'      sha256 "{SHA_A}"\n',
+            f'      sha256 "{SHA_A}"\n      depends_on "rust" => :build\n',
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self._write_formula(tmp, "demo-tool.rb", stray_branch_rust)
+            with self.assertRaisesRegex(
+                AssertionError, r'has stray \'depends_on "rust" => :build\''
+            ):
+                validate_formulas.validate_formula(path)
+
+        # Stray top-level depends_on "rust" => :build on a 4-arch prebuilt formula.
+        oa_text = (REPO_ROOT / "Formula" / "oa.rb").read_text(encoding="utf-8")
+        stray_top_rust = oa_text.replace(
+            '  license "MIT"\n',
+            '  license "MIT"\n  depends_on "rust" => :build\n',
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self._write_formula(tmp, "oa.rb", stray_top_rust)
+            with self.assertRaisesRegex(
+                AssertionError, r'prebuilt-only formula contains stray'
+            ):
+                validate_formulas.validate_formula(path)
+
+    def test_validate_tar_safety_rejects_traversal_and_unsafe_links(self) -> None:
+        def _tar_with_member(info: tarfile.TarInfo, payload: bytes = b"") -> bytes:
+            buf = io.BytesIO()
+            with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+                if info.isfile():
+                    info.size = len(payload)
+                    tar.addfile(info, io.BytesIO(payload))
+                else:
+                    tar.addfile(info)
+            return buf.getvalue()
+
+        for bad_name in ("../evil", "foo/../../evil", "/etc/passwd"):
+            with self.subTest(bad_name=bad_name):
+                info = tarfile.TarInfo(name=bad_name)
+                raw = _tar_with_member(info, b"x")
+                with (
+                    tarfile.open(fileobj=io.BytesIO(raw), mode="r:gz") as tar,
+                    self.assertRaisesRegex(AssertionError, "unsafe archive member path"),
+                ):
+                    validate_formulas.validate_tar_safety(tar, "test")
+
+        # Symlink escaping archive root.
+        sym = tarfile.TarInfo(name="dir/link")
+        sym.type = tarfile.SYMTYPE
+        sym.linkname = "../../etc/passwd"
+        raw_sym = _tar_with_member(sym)
+        with (
+            tarfile.open(fileobj=io.BytesIO(raw_sym), mode="r:gz") as tar,
+            self.assertRaisesRegex(AssertionError, "escapes extraction root"),
+        ):
+            validate_formulas.validate_tar_safety(tar, "test")
+
+        # Hardlink with parent traversal.
+        hlnk = tarfile.TarInfo(name="dir/hard")
+        hlnk.type = tarfile.LNKTYPE
+        hlnk.linkname = "../secret"
+        raw_hlnk = _tar_with_member(hlnk)
+        with (
+            tarfile.open(fileobj=io.BytesIO(raw_hlnk), mode="r:gz") as tar,
+            self.assertRaisesRegex(AssertionError, "escapes extraction root"),
+        ):
+            validate_formulas.validate_tar_safety(tar, "test")
+
+        # Safe relative symlink inside archive root passes.
+        ok_sym = tarfile.TarInfo(name="dir/alias")
+        ok_sym.type = tarfile.SYMTYPE
+        ok_sym.linkname = "./bin"
+        raw_ok = _tar_with_member(ok_sym)
+        with tarfile.open(fileobj=io.BytesIO(raw_ok), mode="r:gz") as tar:
+            members = validate_formulas.validate_tar_safety(tar, "test")
+            self.assertEqual(len(members), 1)
+
+    def test_validate_binary_header_elf64_match_and_mismatch(self) -> None:
+        elf_x64 = make_elf64_header(62)
+        elf_arm64 = make_elf64_header(183)
+        elf32_x64 = make_elf64_header(62, ei_class=1)
+
+        validate_formulas.validate_binary_header(elf_x64, "linux", "x86_64", "ctx")
+        validate_formulas.validate_binary_header(elf_arm64, "linux", "arm64", "ctx")
+
+        with self.assertRaisesRegex(AssertionError, "e_machine mismatch"):
+            validate_formulas.validate_binary_header(elf_x64, "linux", "arm64", "ctx")
+        with self.assertRaisesRegex(AssertionError, "e_machine mismatch"):
+            validate_formulas.validate_binary_header(elf_arm64, "linux", "x86_64", "ctx")
+        with self.assertRaisesRegex(AssertionError, "expected ELF64"):
+            validate_formulas.validate_binary_header(elf32_x64, "linux", "x86_64", "ctx")
+        with self.assertRaisesRegex(AssertionError, "expected ELF magic"):
+            validate_formulas.validate_binary_header(
+                make_macho64_header(0x0100000C), "linux", "arm64", "ctx"
+            )
+
+    def test_validate_binary_header_macho64_and_fat_match_and_mismatch(self) -> None:
+        macho_arm64 = make_macho64_header(0x0100000C, little_endian=True)
+        macho_x64 = make_macho64_header(0x01000007, little_endian=True)
+        macho_arm64_be = make_macho64_header(0x0100000C, little_endian=False)
+        fat_both = make_fat_macho_header([0x0100000C, 0x01000007])
+        fat_x64_only = make_fat_macho_header([0x01000007])
+
+        validate_formulas.validate_binary_header(macho_arm64, "macos", "arm64", "ctx")
+        validate_formulas.validate_binary_header(macho_x64, "macos", "x86_64", "ctx")
+        validate_formulas.validate_binary_header(macho_arm64_be, "macos", "arm64", "ctx")
+        validate_formulas.validate_binary_header(fat_both, "macos", "arm64", "ctx")
+        validate_formulas.validate_binary_header(fat_both, "macos", "x86_64", "ctx")
+        validate_formulas.validate_binary_header(fat_x64_only, "macos", "x86_64", "ctx")
+
+        with self.assertRaisesRegex(AssertionError, "cputype mismatch"):
+            validate_formulas.validate_binary_header(macho_arm64, "macos", "x86_64", "ctx")
+        with self.assertRaisesRegex(AssertionError, "cputype mismatch"):
+            validate_formulas.validate_binary_header(macho_x64, "macos", "arm64", "ctx")
+        with self.assertRaisesRegex(AssertionError, "Fat Mach-O missing cputype"):
+            validate_formulas.validate_binary_header(fat_x64_only, "macos", "arm64", "ctx")
+        with self.assertRaisesRegex(AssertionError, "expected Mach-O 64-bit or Fat Mach-O magic"):
+            validate_formulas.validate_binary_header(
+                make_elf64_header(62), "macos", "x86_64", "ctx"
+            )
+
+    def test_validate_archive_bytes_source_cargo_toml_and_missing_binary(self) -> None:
+        src_branch = validate_formulas.PlatformArtifact(
+            os_name="macos",
+            arch="x86_64",
+            url="https://github.com/alexander-src/demo-tool/archive/refs/tags/v0.2.0.tar.gz",
+            sha256=SHA_B,
+            is_source_archive=True,
+            has_rust_build_dep=True,
+        )
+        ok_src = make_targz_bytes({"demo-tool-0.2.0/Cargo.toml": b"[package]\n"})
+        validate_formulas.validate_archive_bytes(ok_src, "demo-tool", src_branch, "src")
+
+        no_cargo = make_targz_bytes({"demo-tool-0.2.0/README.md": b"hi"})
+        with self.assertRaisesRegex(AssertionError, "does not contain Cargo.toml"):
+            validate_formulas.validate_archive_bytes(no_cargo, "demo-tool", src_branch, "src")
+
+        bin_branch = validate_formulas.PlatformArtifact(
+            os_name="linux",
+            arch="arm64",
+            url="https://github.com/alexander-src/demo-tool/releases/download/v0.2.0/demo-tool-v0.2.0-aarch64-unknown-linux-gnu.tar.gz",
+            sha256=SHA_C,
+            is_source_archive=False,
+            has_rust_build_dep=False,
+        )
+        missing_bin = make_targz_bytes({"demo-tool/other-bin": make_elf64_header(183)})
+        with self.assertRaisesRegex(AssertionError, "does not contain binary 'demo-tool'"):
+            validate_formulas.validate_archive_bytes(missing_bin, "demo-tool", bin_branch, "bin")
+
+    def test_download_artifact_retry_and_github_token(self) -> None:
+        sleeps: list[float] = []
+        seen_auth: list[str | None] = []
+        calls = 0
+
+        def flaky(req, timeout=60):
+            nonlocal calls
+            calls += 1
+            seen_auth.append(req.get_header("Authorization"))
+            if calls == 1:
+                raise urllib.error.HTTPError(
+                    req.full_url, 429, "Too Many Requests", Message(), io.BytesIO()
+                )
+            if calls == 2:
+                raise urllib.error.HTTPError(
+                    req.full_url, 503, "Service Unavailable", Message(), io.BytesIO()
+                )
+            return _FakeResponse(b"archive-bytes")
+
+        with (
+            mock.patch.dict(os.environ, {"GITHUB_TOKEN": "ghp_tok"}, clear=True),
+            mock.patch("urllib.request.urlopen", side_effect=flaky),
+        ):
+            data = validate_formulas.download_artifact(
+                "https://github.com/alexander-src/oa/releases/download/v0.10.0/oa-linux-x86_64.tar.gz",
+                max_retries=3,
+                backoff_base=0.1,
+                sleep_fn=sleeps.append,
+            )
+        self.assertEqual(data, b"archive-bytes")
+        self.assertEqual(calls, 3)
+        self.assertEqual(sleeps, [0.1, 0.2])
+        self.assertEqual(seen_auth, ["Bearer ghp_tok"] * 3)
+
+        # HTTP 404 fails immediately without retry.
+        no_retry_sleeps: list[float] = []
+
+        def fail_404(req, timeout=60):
+            raise urllib.error.HTTPError(
+                req.full_url, 404, "Not Found", Message(), io.BytesIO()
+            )
+
+        with (
+            mock.patch("urllib.request.urlopen", side_effect=fail_404),
+            self.assertRaises(urllib.error.HTTPError) as cm,
+        ):
+            validate_formulas.download_artifact(
+                "https://github.com/alexander-src/oa/releases/download/v9.9.9/missing.tar.gz",
+                max_retries=3,
+                backoff_base=0.1,
+                sleep_fn=no_retry_sleeps.append,
+            )
+        cm.exception.close()
+        self.assertEqual(no_retry_sleeps, [])
 
 
 class TestCheckUpdates(unittest.TestCase):

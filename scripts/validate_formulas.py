@@ -1,14 +1,26 @@
 #!/usr/bin/env python3
-"""Validate Homebrew formula metadata, class names, platforms, URLs, SHA-256 digests, and README sync."""
+"""Validate Homebrew formula metadata, platforms, URLs, SHA-256 digests, archive safety, binary headers, and README sync."""
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import glob
 import hashlib
+import io
 import os
+import platform
+import posixpath
 import re
+import struct
+import subprocess
 import sys
+import tarfile
+import tempfile
+import time
+import urllib.error
+import urllib.parse
 import urllib.request
+from collections.abc import Callable
 
 _RUBY_BLOCK_OPEN_RE = re.compile(
     r"^\s*(?:if|unless|case|while|until|for|def|class|module|begin)\b"
@@ -17,10 +29,51 @@ _RUBY_DO_OPEN_RE = re.compile(r"\bdo(?:\s*\|[^|]*\|)?\s*$")
 _RUBY_END_RE = re.compile(r"^\s*end\b")
 _URL_LINE_RE = re.compile(r'^\s*url\s+"', re.MULTILINE)
 _SHA_LINE_RE = re.compile(r'^\s*sha256\s+"', re.MULTILINE)
+_URL_LINE_CAPTURE_RE = re.compile(r'^[ \t]*url\s+"(https://[^"]+)"[ \t]*$')
+_SHA_LINE_CAPTURE_RE = re.compile(r'^[ \t]*sha256\s+"([0-9a-f]{64})"[ \t]*$')
+_RUST_BUILD_DEP_RE = re.compile(r'^[ \t]*depends_on\s+"rust"\s*=>\s*:build\b')
 _URL_SHA_PAIR_RE = re.compile(
     r'^\s*url\s+"(https://[^"]+)"\s*\n\s*sha256\s+"([0-9a-f]{64})"',
     re.MULTILINE,
 )
+
+_ARM_TOKEN_RE = re.compile(r"(?<![a-z0-9])(?:aarch64|arm64)(?![a-z0-9])")
+_X64_TOKEN_RE = re.compile(r"(?<![a-z0-9])(?:x86_64|amd64)(?![a-z0-9])")
+_MACOS_TOKEN_RE = re.compile(r"(?<![a-z0-9])(?:apple-darwin|darwin|macos|osx)(?![a-z0-9])")
+_LINUX_TOKEN_RE = re.compile(r"(?<![a-z0-9])linux(?![a-z0-9])")
+
+_ELF_MAGIC = b"\x7fELF"
+_ELFCLASS64 = 2
+_EM_X86_64 = 62
+_EM_AARCH64 = 183
+
+_MH_MAGIC_64 = 0xFEEDFACF
+_MH_CIGAM_64 = 0xCFFAEDFE
+_FAT_MAGIC = 0xCAFEBABE
+_FAT_CIGAM = 0xBEBAFECA
+_FAT_MAGIC_64 = 0xCAFEBABF
+_FAT_CIGAM_64 = 0xBFBAFECA
+_CPU_TYPE_X86_64 = 0x01000007
+_CPU_TYPE_ARM64 = 0x0100000C
+
+_EXPECTED_PLATFORMS = frozenset(
+    {
+        ("macos", "arm64"),
+        ("macos", "x86_64"),
+        ("linux", "arm64"),
+        ("linux", "x86_64"),
+    }
+)
+
+
+@dataclasses.dataclass(frozen=True)
+class PlatformArtifact:
+    os_name: str
+    arch: str
+    url: str
+    sha256: str
+    is_source_archive: bool
+    has_rust_build_dep: bool
 
 
 def expected_class_name(path: str) -> str:
@@ -80,6 +133,162 @@ def extract_ruby_block(text: str, opener_pattern: str) -> str | None:
     return None
 
 
+def parse_platform_branches(text: str) -> list[PlatformArtifact]:
+    """Parse (os, arch) artifact branches inside on_macos and on_linux blocks."""
+    lines = text.splitlines()
+    branches: list[PlatformArtifact] = []
+
+    current_os: str | None = None
+    os_depth = 0
+    arch_if_depth: int | None = None
+    if_primary_arch: str | None = None
+    current_arch: str | None = None
+    arch_block_depth: int | None = None
+    branch_start_idx: int | None = None
+
+    def _branch_has_rust_dep(start_i: int, end_i: int) -> bool:
+        for scan_i in range(start_i, end_i):
+            scan_code = _strip_ruby_comment(lines[scan_i]).rstrip()
+            if _RUST_BUILD_DEP_RE.match(scan_code):
+                return True
+        return False
+
+    idx = 0
+    while idx < len(lines):
+        code = _strip_ruby_comment(lines[idx]).rstrip()
+        stripped = code.strip()
+        if not stripped:
+            idx += 1
+            continue
+
+        if current_os is None:
+            if re.match(r"^\s*on_macos\s+do\b", code):
+                current_os = "macos"
+                os_depth = 1
+            elif re.match(r"^\s*on_linux\s+do\b", code):
+                current_os = "linux"
+                os_depth = 1
+            idx += 1
+            continue
+
+        if _RUBY_END_RE.match(code):
+            if arch_block_depth is not None and os_depth == arch_block_depth:
+                current_arch = None
+                arch_block_depth = None
+                branch_start_idx = None
+            if arch_if_depth is not None and os_depth == arch_if_depth:
+                current_arch = None
+                if_primary_arch = None
+                arch_if_depth = None
+                branch_start_idx = None
+            os_depth -= 1
+            if os_depth == 0:
+                current_os = None
+            idx += 1
+            continue
+
+        if re.match(r"^\s*if\s+Hardware::CPU\.arm\?", code):
+            os_depth += 1
+            arch_if_depth = os_depth
+            if_primary_arch = "arm64"
+            current_arch = "arm64"
+            branch_start_idx = idx + 1
+            idx += 1
+            continue
+
+        if re.match(r"^\s*if\s+Hardware::CPU\.intel\?", code):
+            os_depth += 1
+            arch_if_depth = os_depth
+            if_primary_arch = "x86_64"
+            current_arch = "x86_64"
+            branch_start_idx = idx + 1
+            idx += 1
+            continue
+
+        if arch_if_depth is not None and os_depth == arch_if_depth:
+            if re.match(r"^\s*elsif\s+Hardware::CPU\.arm\?", code):
+                current_arch = "arm64"
+                branch_start_idx = idx + 1
+                idx += 1
+                continue
+            if re.match(r"^\s*elsif\s+Hardware::CPU\.intel\?", code):
+                current_arch = "x86_64"
+                branch_start_idx = idx + 1
+                idx += 1
+                continue
+            if re.match(r"^\s*else\b", code):
+                if if_primary_arch == "arm64":
+                    current_arch = "x86_64"
+                elif if_primary_arch == "x86_64":
+                    current_arch = "arm64"
+                branch_start_idx = idx + 1
+                idx += 1
+                continue
+
+        if re.match(r"^\s*on_arm\s+do\b", code):
+            os_depth += 1
+            arch_block_depth = os_depth
+            current_arch = "arm64"
+            branch_start_idx = idx + 1
+            idx += 1
+            continue
+
+        if re.match(r"^\s*on_intel\s+do\b", code):
+            os_depth += 1
+            arch_block_depth = os_depth
+            current_arch = "x86_64"
+            branch_start_idx = idx + 1
+            idx += 1
+            continue
+
+        if _RUBY_BLOCK_OPEN_RE.match(code) or _RUBY_DO_OPEN_RE.search(code):
+            os_depth += 1
+            idx += 1
+            continue
+
+        url_m = _URL_LINE_CAPTURE_RE.match(code)
+        if url_m and current_arch is not None and idx + 1 < len(lines):
+            next_code = _strip_ruby_comment(lines[idx + 1]).rstrip()
+            sha_m = _SHA_LINE_CAPTURE_RE.match(next_code)
+            if sha_m:
+                url = url_m.group(1)
+                sha = sha_m.group(1)
+                # Find end of this branch body to inspect depends_on directives.
+                scan = idx + 2
+                while scan < len(lines):
+                    scan_code = _strip_ruby_comment(lines[scan]).rstrip()
+                    if not scan_code.strip():
+                        scan += 1
+                        continue
+                    if (
+                        _RUBY_END_RE.match(scan_code)
+                        or re.match(r"^\s*(?:else|elsif)\b", scan_code)
+                        or _URL_LINE_CAPTURE_RE.match(scan_code)
+                    ):
+                        break
+                    scan += 1
+
+                start_scan = branch_start_idx if branch_start_idx is not None else idx
+                has_rust = _branch_has_rust_dep(start_scan, scan)
+                is_source = "/archive/refs/tags/" in url
+                branches.append(
+                    PlatformArtifact(
+                        os_name=current_os,
+                        arch=current_arch,
+                        url=url,
+                        sha256=sha,
+                        is_source_archive=is_source,
+                        has_rust_build_dep=has_rust,
+                    )
+                )
+                idx += 2
+                continue
+
+        idx += 1
+
+    return branches
+
+
 def validate_platform_block(path: str, os_name: str, block: str | None) -> None:
     assert block is not None, f"{path}: missing or unclosed '{os_name} do ... end' block"
 
@@ -102,6 +311,283 @@ def validate_platform_block(path: str, os_name: str, block: str | None) -> None:
         f"{path}: {os_name} block must declare url entries for both arm and intel "
         f"(found {block_url_count})"
     )
+
+
+def validate_branch_alignment(
+    path: str, text: str, branches: list[PlatformArtifact]
+) -> None:
+    """Verify every (os, arch) branch aligns with its URL target and Rust build dep."""
+    seen_targets: set[tuple[str, str]] = set()
+    for branch in branches:
+        target = (branch.os_name, branch.arch)
+        assert target not in seen_targets, (
+            f"{path}: duplicate platform branch for ({branch.os_name}, {branch.arch})"
+        )
+        seen_targets.add(target)
+
+        if branch.is_source_archive:
+            assert branch.has_rust_build_dep, (
+                f"{path}: ({branch.os_name}, {branch.arch}) source archive "
+                f"{branch.url} is missing 'depends_on \"rust\" => :build'"
+            )
+            continue
+
+        assert not branch.has_rust_build_dep, (
+            f"{path}: ({branch.os_name}, {branch.arch}) prebuilt archive "
+            f"{branch.url} has stray 'depends_on \"rust\" => :build'"
+        )
+
+        basename = posixpath.basename(urllib.parse.urlparse(branch.url).path).lower()
+        has_macos = bool(_MACOS_TOKEN_RE.search(basename))
+        has_linux = bool(_LINUX_TOKEN_RE.search(basename))
+        assert has_macos != has_linux, (
+            f"{path}: ({branch.os_name}, {branch.arch}) prebuilt url '{basename}' "
+            "must unambiguously specify macOS or Linux"
+        )
+        url_os = "macos" if has_macos else "linux"
+        assert url_os == branch.os_name, (
+            f"{path}: ({branch.os_name}, {branch.arch}) branch uses {url_os} url '{basename}'"
+        )
+
+        has_universal = "universal" in basename
+        if not (branch.os_name == "macos" and has_universal):
+            has_arm = bool(_ARM_TOKEN_RE.search(basename))
+            has_x64 = bool(_X64_TOKEN_RE.search(basename))
+            assert has_arm != has_x64, (
+                f"{path}: ({branch.os_name}, {branch.arch}) prebuilt url '{basename}' "
+                "must unambiguously specify arm64 or x86_64"
+            )
+            url_arch = "arm64" if has_arm else "x86_64"
+            assert url_arch == branch.arch, (
+                f"{path}: ({branch.os_name}, {branch.arch}) branch uses "
+                f"{url_arch} url '{basename}'"
+            )
+
+    missing_targets = sorted(_EXPECTED_PLATFORMS - seen_targets)
+    assert not missing_targets, (
+        f"{path}: missing (os, arch) branch coverage for {missing_targets}"
+    )
+
+    if not any(branch.is_source_archive for branch in branches):
+        has_any_rust_dep = any(
+            _RUST_BUILD_DEP_RE.match(_strip_ruby_comment(line).rstrip())
+            for line in text.splitlines()
+        )
+        assert not has_any_rust_dep, (
+            f"{path}: prebuilt-only formula contains stray 'depends_on \"rust\" => :build'"
+        )
+
+
+def _is_safe_tar_relpath(raw_path: str) -> bool:
+    if not raw_path or raw_path.startswith(("/", "\\")):
+        return False
+    if re.match(r"^[A-Za-z]:", raw_path):
+        return False
+    parts = re.split(r"[/\\]", raw_path)
+    return ".." not in parts
+
+
+def validate_tar_safety(tar: tarfile.TarFile, context: str) -> list[tarfile.TarInfo]:
+    """Validate every tar member path and link target stays safely within extraction root."""
+    members = tar.getmembers()
+    assert members, f"{context}: archive is empty"
+
+    for member in members:
+        name = member.name
+        assert _is_safe_tar_relpath(name), (
+            f"{context}: unsafe archive member path {name!r}"
+        )
+        assert not (member.isdev() or member.isfifo()), (
+            f"{context}: special device/FIFO member not allowed: {name!r}"
+        )
+
+        if member.issym() or member.islnk():
+            target = member.linkname
+            assert target and not target.startswith(("/", "\\")), (
+                f"{context}: unsafe absolute link target {target!r} for {name!r}"
+            )
+            assert not re.match(r"^[A-Za-z]:", target), (
+                f"{context}: unsafe drive link target {target!r} for {name!r}"
+            )
+            if member.issym():
+                member_norm = posixpath.normpath(name)
+                base_dir = posixpath.dirname(member_norm)
+                resolved = posixpath.normpath(
+                    posixpath.join(base_dir, target) if base_dir else target
+                )
+                assert resolved != ".." and not resolved.startswith("../"), (
+                    f"{context}: symlink {name!r} -> {target!r} escapes extraction root"
+                )
+            else:
+                assert _is_safe_tar_relpath(target), (
+                    f"{context}: hardlink {name!r} -> {target!r} escapes extraction root"
+                )
+
+    return members
+
+
+def validate_binary_header(
+    data: bytes, expected_os: str, expected_arch: str, context: str
+) -> None:
+    """Validate native ELF64 or Mach-O 64-bit / Fat Mach-O header matches (os, arch)."""
+    assert len(data) >= 20, f"{context}: binary too small ({len(data)} bytes)"
+
+    if expected_os == "linux":
+        assert data[:4] == _ELF_MAGIC, (
+            f"{context}: expected ELF magic (\\x7fELF), got {data[:4]!r}"
+        )
+        ei_class = data[4]
+        assert ei_class == _ELFCLASS64, (
+            f"{context}: expected ELF64 (EI_CLASS=2), got EI_CLASS={ei_class}"
+        )
+        ei_data = data[5]
+        assert ei_data in {1, 2}, f"{context}: invalid ELF endianness EI_DATA={ei_data}"
+        endian = "<" if ei_data == 1 else ">"
+        (e_machine,) = struct.unpack_from(f"{endian}H", data, 18)
+        expected_machine = _EM_AARCH64 if expected_arch == "arm64" else _EM_X86_64
+        assert e_machine == expected_machine, (
+            f"{context}: ELF64 e_machine mismatch for {expected_arch}: "
+            f"got {e_machine}, expected {expected_machine}"
+        )
+        return
+
+    if expected_os == "macos":
+        expected_cputype = (
+            _CPU_TYPE_ARM64 if expected_arch == "arm64" else _CPU_TYPE_X86_64
+        )
+        (magic_be,) = struct.unpack_from(">I", data, 0)
+
+        if magic_be in {_MH_MAGIC_64, _MH_CIGAM_64}:
+            endian = ">" if magic_be == _MH_MAGIC_64 else "<"
+            (cputype,) = struct.unpack_from(f"{endian}I", data, 4)
+            assert cputype == expected_cputype, (
+                f"{context}: Mach-O 64-bit cputype mismatch for {expected_arch}: "
+                f"got 0x{cputype:08x}, expected 0x{expected_cputype:08x}"
+            )
+            return
+
+        fat_specs = {
+            _FAT_MAGIC: (">", 20),
+            _FAT_CIGAM: ("<", 20),
+            _FAT_MAGIC_64: (">", 32),
+            _FAT_CIGAM_64: ("<", 32),
+        }
+        if magic_be in fat_specs:
+            endian, entry_size = fat_specs[magic_be]
+            (nfat_arch,) = struct.unpack_from(f"{endian}I", data, 4)
+            assert 1 <= nfat_arch <= 64, (
+                f"{context}: invalid Fat Mach-O slice count {nfat_arch}"
+            )
+            header_end = 8 + nfat_arch * entry_size
+            assert len(data) >= header_end, (
+                f"{context}: truncated Fat Mach-O header ({len(data)} < {header_end})"
+            )
+            cputypes = {
+                struct.unpack_from(f"{endian}I", data, 8 + i * entry_size)[0]
+                for i in range(nfat_arch)
+            }
+            assert expected_cputype in cputypes, (
+                f"{context}: Fat Mach-O missing cputype 0x{expected_cputype:08x} "
+                f"for {expected_arch} (found {[hex(c) for c in sorted(cputypes)]})"
+            )
+            return
+
+        raise AssertionError(
+            f"{context}: expected Mach-O 64-bit or Fat Mach-O magic, got 0x{magic_be:08x}"
+        )
+
+    raise AssertionError(f"{context}: unsupported OS {expected_os!r}")
+
+
+def validate_archive_bytes(
+    data: bytes,
+    binary_name: str,
+    branch: PlatformArtifact,
+    context: str,
+) -> None:
+    """Inspect a downloaded .tar.gz archive for path safety and Cargo.toml or binary headers."""
+    try:
+        with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tar:
+            members = validate_tar_safety(tar, context)
+
+            if branch.is_source_archive:
+                has_cargo = any(
+                    m.isfile() and posixpath.basename(m.name) == "Cargo.toml"
+                    for m in members
+                )
+                assert has_cargo, f"{context}: source archive does not contain Cargo.toml"
+                return
+
+            bin_member = next(
+                (
+                    m
+                    for m in members
+                    if m.isfile() and posixpath.basename(m.name) == binary_name
+                ),
+                None,
+            )
+            assert bin_member is not None, (
+                f"{context}: prebuilt archive does not contain binary '{binary_name}'"
+            )
+            extracted = tar.extractfile(bin_member)
+            assert extracted is not None, (
+                f"{context}: could not read binary '{binary_name}' from archive"
+            )
+            bin_bytes = extracted.read()
+    except tarfile.TarError as exc:
+        raise AssertionError(f"{context}: invalid gzip tar archive: {exc}") from exc
+
+    validate_binary_header(
+        bin_bytes,
+        expected_os=branch.os_name,
+        expected_arch=branch.arch,
+        context=context,
+    )
+
+
+def _is_retryable_http_status(code: int) -> bool:
+    return code == 429 or 500 <= code <= 599
+
+
+def download_artifact(
+    url: str,
+    timeout: int = 60,
+    max_retries: int = 3,
+    backoff_base: float = 0.5,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    token: str | None = None,
+) -> bytes:
+    """Download a release artifact with optional GITHUB_TOKEN auth and bounded retry/backoff."""
+    headers = {"User-Agent": "homebrew-tap-ci"}
+    resolved_token = token if token is not None else os.environ.get("GITHUB_TOKEN")
+    if resolved_token and urllib.parse.urlparse(url).hostname in {
+        "api.github.com",
+        "github.com",
+        "objects.githubusercontent.com",
+    }:
+        headers["Authorization"] = f"Bearer {resolved_token}"
+
+    req = urllib.request.Request(url, headers=headers)
+    attempt = 0
+    while True:
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return resp.read()
+        except urllib.error.HTTPError as exc:
+            if not _is_retryable_http_status(exc.code) or attempt >= max_retries:
+                raise
+            delay = backoff_base * (2**attempt)
+            retry_after = exc.headers.get("Retry-After") if exc.headers else None
+            if retry_after and retry_after.strip().isdigit() and backoff_base > 0:
+                delay = min(max(delay, float(retry_after.strip())), 10.0)
+            exc.close()
+            sleep_fn(delay)
+            attempt += 1
+        except (urllib.error.URLError, TimeoutError, OSError):
+            if attempt >= max_retries:
+                raise
+            sleep_fn(backoff_base * (2**attempt))
+            attempt += 1
 
 
 def extract_version(path: str, text: str) -> str:
@@ -163,22 +649,134 @@ def validate_formula(path: str, verify_sha: bool = False) -> int:
         "(url, sha256) pair(s)"
     )
 
-    seen_urls: set[str] = set()
-    for url, expected_sha in pairs:
-        assert f"v{version}" in url, f"{path}: url {url} does not reference v{version}"
-        if verify_sha and url not in seen_urls:
-            seen_urls.add(url)
-            req = urllib.request.Request(url, headers={"User-Agent": "homebrew-tap-ci"})
-            with urllib.request.urlopen(req, timeout=60) as resp:
-                data = resp.read()
-            got_sha = hashlib.sha256(data).hexdigest()
-            if got_sha != expected_sha:
-                raise AssertionError(
-                    f"{path}: SHA-256 mismatch for {url}: "
-                    f"got {got_sha}, expected {expected_sha}"
+    branches = parse_platform_branches(text)
+    assert len(branches) == len(pairs), (
+        f"{path}: parsed {len(branches)} platform branch(es) for {len(pairs)} "
+        "(url, sha256) pair(s)"
+    )
+    validate_branch_alignment(path, text, branches)
+
+    bin_name = formula_name(path)
+    downloaded_cache: dict[str, bytes] = {}
+    for branch in branches:
+        assert f"v{version}" in branch.url, (
+            f"{path}: url {branch.url} does not reference v{version}"
+        )
+        if verify_sha:
+            if branch.url not in downloaded_cache:
+                data = download_artifact(branch.url)
+                got_sha = hashlib.sha256(data).hexdigest()
+                if got_sha != branch.sha256:
+                    raise AssertionError(
+                        f"{path}: SHA-256 mismatch for {branch.url}: "
+                        f"got {got_sha}, expected {branch.sha256}"
+                    )
+                downloaded_cache[branch.url] = data
+                print(
+                    f"  OK {path} [{branch.os_name}/{branch.arch}]: "
+                    f"{branch.url} ({len(data)} bytes, sha256={got_sha[:12]}...)"
                 )
-            print(f"  OK {path}: {url} ({len(data)} bytes, sha256={got_sha[:12]}...)")
+            else:
+                data = downloaded_cache[branch.url]
+
+            validate_archive_bytes(
+                data,
+                binary_name=bin_name,
+                branch=branch,
+                context=f"{path} [{branch.os_name}/{branch.arch}]",
+            )
     return len(pairs)
+
+
+def detect_host_platform() -> tuple[str, str]:
+    os_map = {"linux": "linux", "darwin": "macos"}
+    arch_map = {"x86_64": "x86_64", "amd64": "x86_64", "aarch64": "arm64", "arm64": "arm64"}
+    host_os = os_map.get(sys.platform)
+    host_arch = arch_map.get(platform.machine().lower())
+    if host_os is None or host_arch is None:
+        raise AssertionError(
+            f"Unsupported host platform for native smoke test: "
+            f"{sys.platform}/{platform.machine()}"
+        )
+    return host_os, host_arch
+
+
+def smoke_test_native(formula_dir: str = "Formula") -> int:
+    """Download, verify, and execute every prebuilt formula matching the host OS/arch."""
+    host_os, host_arch = detect_host_platform()
+    formulas = sorted(glob.glob(os.path.join(formula_dir, "*.rb")))
+    assert formulas, f"No formulas found in {os.path.join(formula_dir, '*.rb')}"
+
+    tested = 0
+    for path in formulas:
+        with open(path, encoding="utf-8") as fh:
+            text = fh.read()
+        name = formula_name(path)
+        version = extract_version(path, text)
+        branches = parse_platform_branches(text)
+        branch = next(
+            (b for b in branches if b.os_name == host_os and b.arch == host_arch),
+            None,
+        )
+        assert branch is not None, (
+            f"{path}: missing ({host_os}, {host_arch}) branch for native smoke test"
+        )
+        if branch.is_source_archive:
+            print(
+                f"SKIP {name:12s} {version} ({host_os}/{host_arch}): "
+                "uses Cargo source fallback"
+            )
+            continue
+
+        data = download_artifact(branch.url)
+        got_sha = hashlib.sha256(data).hexdigest()
+        assert got_sha == branch.sha256, (
+            f"{path}: SHA-256 mismatch for {branch.url}: "
+            f"got {got_sha}, expected {branch.sha256}"
+        )
+        validate_archive_bytes(
+            data,
+            binary_name=name,
+            branch=branch,
+            context=f"{path} [{host_os}/{host_arch}]",
+        )
+
+        with tempfile.TemporaryDirectory(prefix=f"smoke-{name}-") as tmp_dir:
+            with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tar:
+                tar.extractall(tmp_dir, filter="data")
+            bin_path: str | None = None
+            for root, _, files in os.walk(tmp_dir):
+                if name in files:
+                    bin_path = os.path.join(root, name)
+                    break
+            assert bin_path is not None, (
+                f"{path}: extracted archive did not contain binary '{name}'"
+            )
+            os.chmod(bin_path, 0o755)
+            proc = subprocess.run(
+                [bin_path, "--version"],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            assert proc.returncode == 0, (
+                f"{path}: '{name} --version' exited {proc.returncode}: {proc.stderr}"
+            )
+            assert version in proc.stdout, (
+                f"{path}: '{name} --version' output {proc.stdout!r} "
+                f"did not contain version {version!r}"
+            )
+            print(
+                f"PASS {name:12s} {version} ({host_os}/{host_arch}): "
+                f"{proc.stdout.strip()}"
+            )
+            tested += 1
+
+    assert tested > 0, (
+        f"No prebuilt formulas found to smoke test on {host_os}/{host_arch}"
+    )
+    return tested
 
 
 def parse_readme_formulas(readme_text: str) -> dict[str, str]:
@@ -278,7 +876,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--verify-sha",
         action="store_true",
-        help="Download each unique release URL and verify its SHA-256 digest.",
+        help="Download each unique release URL, verify SHA-256, tar safety, and binary headers.",
+    )
+    parser.add_argument(
+        "--smoke-native",
+        action="store_true",
+        help="Download, verify, and execute every prebuilt formula matching the host OS/arch.",
     )
     parser.add_argument(
         "--formula-dir",
@@ -293,12 +896,17 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
+        if args.smoke_native:
+            tested = smoke_test_native(formula_dir=args.formula_dir)
+            print(f"Native smoke test passed for {tested} prebuilt formula(s).")
+            return 0
+
         formula_count, total_pairs = validate_tap(
             formula_dir=args.formula_dir,
             readme_path=args.readme,
             verify_sha=args.verify_sha,
         )
-    except AssertionError as exc:
+    except (AssertionError, urllib.error.URLError, TimeoutError, OSError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
 
