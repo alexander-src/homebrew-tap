@@ -402,6 +402,39 @@ def validate_branch_alignment(
         )
 
 
+def extract_bin_installs(path: str, install_block: str, bin_name: str) -> list[str]:
+    """Extract and validate bin.install declarations inside def install."""
+    found: list[str] = []
+    for raw_line in install_block.splitlines():
+        code = _strip_ruby_comment(raw_line).strip()
+        if not re.search(r"\bbin\.install\b", code):
+            continue
+        rename_m = re.fullmatch(
+            r'bin\.install\s+(["\'])([^"\']+)\1\s*=>\s*(["\'])([^"\']+)\3',
+            code,
+        )
+        if rename_m:
+            target = rename_m.group(4).strip()
+        else:
+            direct_m = re.fullmatch(r'bin\.install\s+(["\'])([^"\']+)\1', code)
+            assert direct_m, f"{path}: malformed bin.install line: {raw_line.strip()!r}"
+            raw_target = direct_m.group(2).strip()
+            assert raw_target and ".." not in re.split(r"[/\\]", raw_target), (
+                f"{path}: unsafe bin.install target {raw_target!r}"
+            )
+            target = posixpath.basename(raw_target)
+        assert target == bin_name, (
+            f"{path}: bin.install target {target!r} does not match expected "
+            f"formula binary {bin_name!r}"
+        )
+        found.append(target)
+
+    assert found, (
+        f"{path}: def install must install expected binary '{bin_name}' via bin.install"
+    )
+    return found
+
+
 def extract_man1_installs(path: str, install_block: str, bin_name: str) -> list[str]:
     """Extract and validate any man1.install targets declared in def install."""
     allowed = {f"{bin_name}.1", f"man/{bin_name}.1"}
@@ -426,6 +459,29 @@ def extract_man1_installs(path: str, install_block: str, bin_name: str) -> list[
         found.append(relpath)
 
     return found
+
+
+def has_man1_test_assertion(test_block: str, man_basename: str) -> bool:
+    """Return True if test do asserts that man1/<man_basename> exists."""
+    escaped = re.escape(man_basename)
+    predicate_re = re.compile(
+        rf'\bassert_predicate\s+\(?\s*man1\s*/\s*(["\']){escaped}\1\s*\)?\s*,\s*:exist\?'
+    )
+    exist_method_re = re.compile(
+        rf'\bassert\b.*\(?\s*man1\s*/\s*(["\']){escaped}\1\s*\)?\.exist\?'
+    )
+    file_exist_re = re.compile(
+        rf'\bassert\b.*File\.exist\?\(\s*man1\s*/\s*(["\']){escaped}\1\s*\)'
+    )
+    for raw_line in test_block.splitlines():
+        code = _strip_ruby_comment(raw_line)
+        if (
+            predicate_re.search(code)
+            or exist_method_re.search(code)
+            or file_exist_re.search(code)
+        ):
+            return True
+    return False
 
 
 def _is_safe_tar_relpath(raw_path: str) -> bool:
@@ -682,6 +738,35 @@ def extract_version(path: str, text: str) -> str:
     return ver_m.group(1)
 
 
+def extract_homepage(path: str, text: str) -> str:
+    """Extract and validate that homepage is a well-formed https:// URL."""
+    for raw_line in text.splitlines():
+        code = _strip_ruby_comment(raw_line).strip()
+        m = re.fullmatch(r'homepage\s+(["\'])([^"\']*)\1', code)
+        if m:
+            url = m.group(2)
+            parsed = urllib.parse.urlparse(url)
+            assert (
+                parsed.scheme == "https"
+                and bool(parsed.netloc)
+                and not any(ch.isspace() for ch in url)
+            ), f"{path}: homepage must be a valid https:// URL, got {url!r}"
+            return url
+    raise AssertionError(f"{path}: missing https homepage")
+
+
+def extract_license(path: str, text: str) -> str:
+    """Extract and validate that license is present and non-empty."""
+    for raw_line in text.splitlines():
+        code = _strip_ruby_comment(raw_line).strip()
+        m = re.fullmatch(r'license\s+(["\'])([^"\']*)\1', code)
+        if m:
+            value = m.group(2).strip()
+            assert value, f"{path}: license must be non-empty"
+            return value
+    raise AssertionError(f"{path}: missing license")
+
+
 def validate_formula(path: str, verify_sha: bool = False) -> int:
     with open(path, encoding="utf-8") as fh:
         text = fh.read()
@@ -698,15 +783,14 @@ def validate_formula(path: str, verify_sha: bool = False) -> int:
     assert not desc.endswith("."), f"{path}: desc should not end with a period"
 
     version = extract_version(path, text)
+    extract_homepage(path, text)
+    extract_license(path, text)
 
-    assert re.search(
-        r'^\s*homepage\s+"https://[^"]+"', text, re.MULTILINE
-    ), f"{path}: missing https homepage"
-    assert re.search(r'^\s*license\s+"[^"]+"', text, re.MULTILINE), f"{path}: missing license"
     install_block = extract_ruby_block(text, r"^\s*def\s+install\b")
     assert install_block is not None, f"{path}: missing or unclosed def install block"
 
     bin_name = formula_name(path)
+    extract_bin_installs(path, install_block, bin_name)
     expected_manpages = extract_man1_installs(path, install_block, bin_name)
 
     test_block = extract_ruby_block(text, r"^\s*test\s+do\b")
@@ -718,6 +802,12 @@ def validate_formula(path: str, verify_sha: bool = False) -> int:
     assert has_version_ref, (
         f"{path}: test do block does not reference declared version '{version}'"
     )
+    for man_relpath in expected_manpages:
+        man_basename = posixpath.basename(man_relpath)
+        assert has_man1_test_assertion(test_block, man_basename), (
+            f'{path}: test do block must assert man1/"{man_basename}" exists '
+            f'(declared via man1.install "{man_relpath}")'
+        )
 
     validate_platform_block(
         path, "on_macos", extract_ruby_block(text, r"^\s*on_macos\s+do\b")
@@ -986,7 +1076,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
-        if args.smoke_native:
+        if args.smoke_native and not args.verify_sha:
             tested = smoke_test_native(formula_dir=args.formula_dir)
             print(f"Native smoke test passed for {tested} prebuilt formula(s).")
             return 0
@@ -996,14 +1086,17 @@ def main(argv: list[str] | None = None) -> int:
             readme_path=args.readme,
             verify_sha=args.verify_sha,
         )
+        print(
+            f"Validated {formula_count} formula(s), {total_pairs} artifact entry/entries, "
+            f"and {args.readme} 1:1 sync."
+        )
+        if args.smoke_native:
+            tested = smoke_test_native(formula_dir=args.formula_dir)
+            print(f"Native smoke test passed for {tested} prebuilt formula(s).")
     except (AssertionError, urllib.error.URLError, TimeoutError, OSError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
 
-    print(
-        f"Validated {formula_count} formula(s), {total_pairs} artifact entry/entries, "
-        f"and {args.readme} 1:1 sync."
-    )
     return 0
 
 

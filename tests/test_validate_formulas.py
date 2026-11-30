@@ -1892,6 +1892,128 @@ end
             self.assertEqual(rc, 1)
             self.assertIn("version drift detected: demo-tool", err.getvalue())
 
+    def test_rejects_man1_install_without_man1_test_assertion(self) -> None:
+        oa_text = (REPO_ROOT / "Formula" / "oa.rb").read_text(encoding="utf-8")
+        missing_assertion = re.sub(
+            r'^[ \t]*assert_predicate\s+man1/"oa\.1",\s*:exist\?\n',
+            "",
+            oa_text,
+            flags=re.MULTILINE,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "oa.rb")
+            pathlib.Path(path).write_text(missing_assertion, encoding="utf-8")
+            with self.assertRaisesRegex(
+                AssertionError, r'test do block must assert man1/"oa\.1" exists'
+            ):
+                validate_formulas.validate_formula(path)
+
+        commented_assertion = oa_text.replace(
+            'assert_predicate man1/"oa.1", :exist?',
+            '# assert_predicate man1/"oa.1", :exist?',
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "oa.rb")
+            pathlib.Path(path).write_text(commented_assertion, encoding="utf-8")
+            with self.assertRaisesRegex(
+                AssertionError, r'test do block must assert man1/"oa\.1" exists'
+            ):
+                validate_formulas.validate_formula(path)
+
+        for alt_assertion in (
+            'assert (man1/"oa.1").exist?',
+            'assert File.exist?(man1/"oa.1")',
+        ):
+            with self.subTest(alt_assertion=alt_assertion):
+                alt_text = oa_text.replace(
+                    'assert_predicate man1/"oa.1", :exist?',
+                    alt_assertion,
+                )
+                with tempfile.TemporaryDirectory() as tmp:
+                    path = os.path.join(tmp, "oa.rb")
+                    pathlib.Path(path).write_text(alt_text, encoding="utf-8")
+                    self.assertEqual(validate_formulas.validate_formula(path), 4)
+
+    def test_rejects_missing_or_mismatched_bin_install(self) -> None:
+        base = make_valid_formula()
+
+        for bad_install, pattern in (
+            ('bin.install "other-tool"', r"does not match expected formula binary 'demo-tool'"),
+            ('bin.install Dir["*"]', r"malformed bin\.install"),
+            ("# no binary installed", r"must install expected binary 'demo-tool' via bin\.install"),
+        ):
+            with self.subTest(bad_install=bad_install):
+                broken = base.replace('bin.install "demo-tool"', bad_install)
+                with tempfile.TemporaryDirectory() as tmp:
+                    path = os.path.join(tmp, "demo-tool.rb")
+                    pathlib.Path(path).write_text(broken, encoding="utf-8")
+                    with self.assertRaisesRegex(AssertionError, pattern):
+                        validate_formulas.validate_formula(path)
+
+        renamed = base.replace(
+            'bin.install "demo-tool"',
+            'bin.install "target/release/demo-bin" => "demo-tool"',
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "demo-tool.rb")
+            pathlib.Path(path).write_text(renamed, encoding="utf-8")
+            self.assertEqual(validate_formulas.validate_formula(path), 4)
+
+    def test_rejects_invalid_homepage_and_empty_license(self) -> None:
+        base = make_valid_formula()
+
+        for bad_hp, pattern in (
+            ('homepage "http://github.com/alexander-src/demo-tool"', r"valid https:// URL"),
+            ('homepage "https://"', r"valid https:// URL"),
+            ('# homepage "https://github.com/alexander-src/demo-tool"', r"missing https homepage"),
+        ):
+            with self.subTest(bad_hp=bad_hp):
+                broken = base.replace(
+                    'homepage "https://github.com/alexander-src/demo-tool"',
+                    bad_hp,
+                )
+                with tempfile.TemporaryDirectory() as tmp:
+                    path = os.path.join(tmp, "demo-tool.rb")
+                    pathlib.Path(path).write_text(broken, encoding="utf-8")
+                    with self.assertRaisesRegex(AssertionError, pattern):
+                        validate_formulas.validate_formula(path)
+
+        for bad_lic, pattern in (
+            ('license ""', r"license must be non-empty"),
+            ('license "   "', r"license must be non-empty"),
+            ('# license "MIT"', r"missing license"),
+        ):
+            with self.subTest(bad_lic=bad_lic):
+                broken = base.replace('license "MIT"', bad_lic)
+                with tempfile.TemporaryDirectory() as tmp:
+                    path = os.path.join(tmp, "demo-tool.rb")
+                    pathlib.Path(path).write_text(broken, encoding="utf-8")
+                    with self.assertRaisesRegex(AssertionError, pattern):
+                        validate_formulas.validate_formula(path)
+
+    def test_cli_verify_sha_and_smoke_native_combined_runs_both(self) -> None:
+        with (
+            mock.patch.object(validate_formulas, "validate_tap", return_value=(4, 16)) as m_val,
+            mock.patch.object(validate_formulas, "smoke_test_native", return_value=4) as m_smoke,
+            redirect_stdout(io.StringIO()),
+        ):
+            rc = validate_formulas.main(["--verify-sha", "--smoke-native"])
+        self.assertEqual(rc, 0)
+        m_val.assert_called_once_with(
+            formula_dir="Formula", readme_path="README.md", verify_sha=True
+        )
+        m_smoke.assert_called_once_with(formula_dir="Formula")
+
+        with (
+            mock.patch.object(validate_formulas, "validate_tap", return_value=(4, 16)) as m_val2,
+            mock.patch.object(validate_formulas, "smoke_test_native", return_value=4) as m_smoke2,
+            redirect_stdout(io.StringIO()),
+        ):
+            rc2 = validate_formulas.main(["--smoke-native"])
+        self.assertEqual(rc2, 0)
+        m_val2.assert_not_called()
+        m_smoke2.assert_called_once_with(formula_dir="Formula")
+
 
 if __name__ == "__main__":
     unittest.main()
