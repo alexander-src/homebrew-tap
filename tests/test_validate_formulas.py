@@ -6,6 +6,7 @@ import io
 import json
 import os
 import pathlib
+import re
 import struct
 import sys
 import tarfile
@@ -1682,7 +1683,13 @@ end
         self.assertIsNone(check_updates.detect_manpage_in_archive(tar_empty_man, "oa"))
 
         # 5. ensure_manpage_install adds once, stays idempotent, and updates path if moved.
-        oa_text = (REPO_ROOT / "Formula" / "oa.rb").read_text(encoding="utf-8")
+        oa_text = re.sub(
+            r"^[ \t]*man1\.install[^\n]*\n",
+            "",
+            (REPO_ROOT / "Formula" / "oa.rb").read_text(encoding="utf-8"),
+            flags=re.MULTILINE,
+        )
+        self.assertNotIn("man1.install", oa_text)
         once = check_updates.ensure_manpage_install(oa_text, "oa.1")
         self.assertIn('  def install\n    bin.install "oa"\n    man1.install "oa.1"\n  end', once)
         twice = check_updates.ensure_manpage_install(once, "oa.1")
@@ -1719,7 +1726,13 @@ end
             oa_path = os.path.join(formula_dir, "oa.rb")
             readme_path = os.path.join(tmp, "README.md")
 
-            oa_orig = (REPO_ROOT / "Formula" / "oa.rb").read_text(encoding="utf-8")
+            oa_orig = re.sub(
+                r"^[ \t]*man1\.install[^\n]*\n",
+                "",
+                (REPO_ROOT / "Formula" / "oa.rb").read_text(encoding="utf-8"),
+                flags=re.MULTILINE,
+            )
+            self.assertNotIn("man1.install", oa_orig)
             old_ver = check_updates.extract_formula_metadata(str(REPO_ROOT / "Formula" / "oa.rb"), oa_orig).version
             new_ver = "99.0.0"
             pathlib.Path(oa_path).write_text(oa_orig, encoding="utf-8")
@@ -1793,7 +1806,13 @@ end
                 validate_formulas.validate_formula(path)
 
     def test_validate_man1_install_static_and_tarball_verification(self) -> None:
-        oa_text = (REPO_ROOT / "Formula" / "oa.rb").read_text(encoding="utf-8")
+        oa_text = re.sub(
+            r"^[ \t]*man1\.install[^\n]*\n",
+            "",
+            (REPO_ROOT / "Formula" / "oa.rb").read_text(encoding="utf-8"),
+            flags=re.MULTILINE,
+        )
+        self.assertNotIn("man1.install", oa_text)
 
         # Valid man1.install passes static validation.
         for valid_line in ('    man1.install "oa.1"\n', '    man1.install "man/oa.1"\n'):
