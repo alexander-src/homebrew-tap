@@ -9,7 +9,9 @@ import pathlib
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+import urllib.error
+from contextlib import redirect_stderr, redirect_stdout
+from email.message import Message
 from typing import Self
 from unittest import mock
 
@@ -685,6 +687,615 @@ class TestCheckUpdates(unittest.TestCase):
             self.assertEqual(validate_formulas.validate_tap(formula_dir, readme_path), (1, 4))
             self.assertIn('version "0.3.0"', pathlib.Path(formula_path).read_text(encoding="utf-8"))
             self.assertIn("| `demo-tool` | `0.3.0` |", pathlib.Path(readme_path).read_text(encoding="utf-8"))
+
+    def test_match_release_platform_assets_rust_triples_and_oa_naming(self) -> None:
+        rust_release = {
+            "tag_name": "v0.5.0",
+            "assets": [
+                {
+                    "name": "isa-audit-v0.5.0-aarch64-apple-darwin.tar.gz",
+                    "browser_download_url": "https://example.test/mac-arm.tar.gz",
+                },
+                {
+                    "name": "isa-audit-v0.5.0-x86_64-apple-darwin.tar.gz",
+                    "browser_download_url": "https://example.test/mac-x64.tar.gz",
+                },
+                {
+                    "name": "isa-audit-v0.5.0-aarch64-unknown-linux-gnu.tar.gz",
+                    "browser_download_url": "https://example.test/lin-arm-gnu.tar.gz",
+                },
+                {
+                    "name": "isa-audit-v0.5.0-x86_64-unknown-linux-musl.tar.gz",
+                    "browser_download_url": "https://example.test/lin-x64-musl.tar.gz",
+                },
+                {
+                    "name": "isa-audit-v0.5.0-x86_64-unknown-linux-gnu.tar.gz",
+                    "browser_download_url": "https://example.test/lin-x64-gnu.tar.gz",
+                },
+                {
+                    "name": "isa-audit-v0.5.0-x86_64-pc-windows-msvc.zip",
+                    "browser_download_url": "https://example.test/win-x64.zip",
+                },
+                {
+                    "name": "SHA256SUMS.txt",
+                    "browser_download_url": "https://example.test/SHA256SUMS.txt",
+                },
+            ],
+        }
+        matched = check_updates.match_release_platform_assets(rust_release)
+        self.assertEqual(
+            matched,
+            {
+                ("macos", "arm64"): "https://example.test/mac-arm.tar.gz",
+                ("macos", "x86_64"): "https://example.test/mac-x64.tar.gz",
+                ("linux", "arm64"): "https://example.test/lin-arm-gnu.tar.gz",
+                ("linux", "x86_64"): "https://example.test/lin-x64-gnu.tar.gz",
+            },
+        )
+
+        oa_release = {
+            "tag_name": "v0.11.0",
+            "assets": [
+                {
+                    "name": "oa-macos-arm64.tar.gz",
+                    "browser_download_url": "https://example.test/oa-macos-arm64.tar.gz",
+                },
+                {
+                    "name": "oa-macos-x86_64.tar.gz",
+                    "browser_download_url": "https://example.test/oa-macos-x86_64.tar.gz",
+                },
+                {
+                    "name": "oa-linux-aarch64.tar.gz",
+                    "browser_download_url": "https://example.test/oa-linux-aarch64.tar.gz",
+                },
+                {
+                    "name": "oa-linux-x86_64.tar.gz",
+                    "browser_download_url": "https://example.test/oa-linux-x86_64.tar.gz",
+                },
+                {
+                    "name": "oa-windows-x86_64.zip",
+                    "browser_download_url": "https://example.test/oa-windows-x86_64.zip",
+                },
+            ],
+        }
+        self.assertEqual(
+            check_updates.match_release_platform_assets(oa_release),
+            {
+                ("macos", "arm64"): "https://example.test/oa-macos-arm64.tar.gz",
+                ("macos", "x86_64"): "https://example.test/oa-macos-x86_64.tar.gz",
+                ("linux", "arm64"): "https://example.test/oa-linux-aarch64.tar.gz",
+                ("linux", "x86_64"): "https://example.test/oa-linux-x86_64.tar.gz",
+            },
+        )
+
+        musl_only = {
+            "assets": [
+                {
+                    "name": "tool-v1.0.0-x86_64-unknown-linux-musl.tar.gz",
+                    "browser_download_url": "https://example.test/lin-x64-musl.tar.gz",
+                }
+            ]
+        }
+        self.assertEqual(
+            check_updates.match_release_platform_assets(musl_only),
+            {("linux", "x86_64"): "https://example.test/lin-x64-musl.tar.gz"},
+        )
+
+    def test_parse_formula_platform_branches_for_intel_and_arm_layouts(self) -> None:
+        intel_style = make_valid_formula(version="0.2.0")
+        branches = check_updates.parse_formula_platform_branches(intel_style)
+        self.assertEqual(
+            [(b.os_name, b.arch, b.is_source_fallback) for b in branches],
+            [
+                ("macos", "arm64", False),
+                ("macos", "x86_64", True),
+                ("linux", "x86_64", False),
+                ("linux", "arm64", True),
+            ],
+        )
+
+        oa_text = (REPO_ROOT / "Formula" / "oa.rb").read_text(encoding="utf-8")
+        oa_branches = check_updates.parse_formula_platform_branches(oa_text)
+        self.assertEqual(
+            [(b.os_name, b.arch, b.is_source_fallback) for b in oa_branches],
+            [
+                ("macos", "arm64", False),
+                ("macos", "x86_64", False),
+                ("linux", "arm64", False),
+                ("linux", "x86_64", False),
+            ],
+        )
+
+    def test_promote_two_to_four_targets_intel_layout_and_simplify_install(self) -> None:
+        old_text = make_valid_formula(version="0.2.0")
+        self.assertTrue(check_updates.has_source_fallback(old_text))
+
+        platform_assets = {
+            ("macos", "arm64"): "https://github.com/alexander-src/demo-tool/releases/download/v0.3.0/demo-tool-v0.3.0-aarch64-apple-darwin.tar.gz",
+            ("macos", "x86_64"): "https://github.com/alexander-src/demo-tool/releases/download/v0.3.0/demo-tool-v0.3.0-x86_64-apple-darwin.tar.gz",
+            ("linux", "x86_64"): "https://github.com/alexander-src/demo-tool/releases/download/v0.3.0/demo-tool-v0.3.0-x86_64-unknown-linux-gnu.tar.gz",
+            ("linux", "arm64"): "https://github.com/alexander-src/demo-tool/releases/download/v0.3.0/demo-tool-v0.3.0-aarch64-unknown-linux-gnu.tar.gz",
+        }
+        planned = check_updates.plan_updated_urls(
+            old_text, "0.2.0", "0.3.0", platform_assets=platform_assets
+        )
+        self.assertEqual(
+            planned,
+            [
+                platform_assets[("macos", "arm64")],
+                platform_assets[("macos", "x86_64")],
+                platform_assets[("linux", "x86_64")],
+                platform_assets[("linux", "arm64")],
+            ],
+        )
+
+        digests = {
+            "demo-tool-v0.3.0-aarch64-apple-darwin.tar.gz": "1" * 64,
+            "demo-tool-v0.3.0-x86_64-apple-darwin.tar.gz": "2" * 64,
+            "demo-tool-v0.3.0-x86_64-unknown-linux-gnu.tar.gz": "3" * 64,
+            "demo-tool-v0.3.0-aarch64-unknown-linux-gnu.tar.gz": "4" * 64,
+        }
+        updated = check_updates.render_updated_formula(
+            old_text,
+            old_version="0.2.0",
+            new_version="0.3.0",
+            sha256_by_asset=digests,
+            platform_assets=platform_assets,
+        )
+
+        self.assertFalse(check_updates.has_source_fallback(updated))
+        self.assertNotIn('depends_on "rust" => :build', updated)
+        self.assertNotIn("/archive/refs/tags/", updated)
+        self.assertNotIn("Cargo.toml", updated)
+        self.assertIn('  def install\n    bin.install "demo-tool"\n  end', updated)
+        self.assertIn(platform_assets[("macos", "x86_64")], updated)
+        self.assertIn(platform_assets[("linux", "arm64")], updated)
+        self.assertIn('assert_match "demo-tool 0.3.0"', updated)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "demo-tool.rb")
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(updated)
+            self.assertEqual(validate_formulas.validate_formula(path), 4)
+
+    def test_promote_two_to_four_targets_arm_predicate_layout(self) -> None:
+        arm_layout_formula = f'''class ArmTool < Formula
+  desc "Formula using Hardware::CPU.arm? on both macOS and Linux"
+  homepage "https://github.com/alexander-src/arm-tool"
+  version "0.1.0"
+  license "MIT"
+
+  on_macos do
+    if Hardware::CPU.arm?
+      url "https://github.com/alexander-src/arm-tool/releases/download/v0.1.0/arm-tool-macos-arm64.tar.gz"
+      sha256 "{SHA_A}"
+    else
+      url "https://github.com/alexander-src/arm-tool/archive/refs/tags/v0.1.0.tar.gz"
+      sha256 "{SHA_B}"
+      depends_on "rust" => :build
+    end
+  end
+
+  on_linux do
+    if Hardware::CPU.arm?
+      url "https://github.com/alexander-src/arm-tool/archive/refs/tags/v0.1.0.tar.gz"
+      sha256 "{SHA_B}"
+      depends_on "rust" => :build
+    else
+      url "https://github.com/alexander-src/arm-tool/releases/download/v0.1.0/arm-tool-linux-x86_64.tar.gz"
+      sha256 "{SHA_C}"
+    end
+  end
+
+  def install
+    if File.exist?("Cargo.toml")
+      system "cargo", "install", *std_cargo_args
+    else
+      bin.install "arm-tool"
+    end
+  end
+
+  test do
+    assert_match "arm-tool 0.1.0", shell_output("#{{bin}}/arm-tool --version")
+  end
+end
+'''
+        platform_assets = {
+            ("macos", "arm64"): "https://github.com/alexander-src/arm-tool/releases/download/v0.2.0/arm-tool-macos-arm64.tar.gz",
+            ("macos", "x86_64"): "https://github.com/alexander-src/arm-tool/releases/download/v0.2.0/arm-tool-macos-x86_64.tar.gz",
+            ("linux", "arm64"): "https://github.com/alexander-src/arm-tool/releases/download/v0.2.0/arm-tool-linux-aarch64.tar.gz",
+            ("linux", "x86_64"): "https://github.com/alexander-src/arm-tool/releases/download/v0.2.0/arm-tool-linux-x86_64.tar.gz",
+        }
+        digests = {
+            "arm-tool-macos-arm64.tar.gz": "1" * 64,
+            "arm-tool-macos-x86_64.tar.gz": "2" * 64,
+            "arm-tool-linux-aarch64.tar.gz": "3" * 64,
+            "arm-tool-linux-x86_64.tar.gz": "4" * 64,
+        }
+        updated = check_updates.render_updated_formula(
+            arm_layout_formula,
+            old_version="0.1.0",
+            new_version="0.2.0",
+            sha256_by_asset=digests,
+            platform_assets=platform_assets,
+        )
+        branches = check_updates.parse_formula_platform_branches(updated)
+        self.assertEqual(
+            {(b.os_name, b.arch): b.url for b in branches},
+            platform_assets,
+        )
+        self.assertFalse(check_updates.has_source_fallback(updated))
+        self.assertNotIn("Cargo.toml", updated)
+        self.assertNotIn('depends_on "rust" => :build', updated)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "arm-tool.rb")
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(updated)
+            self.assertEqual(validate_formulas.validate_formula(path), 4)
+
+    def test_partial_promotion_keeps_remaining_rust_fallback_and_cargo_install(self) -> None:
+        old_text = make_valid_formula(version="0.2.0")
+        platform_assets = {
+            ("macos", "arm64"): "https://github.com/alexander-src/demo-tool/releases/download/v0.3.0/demo-tool-v0.3.0-aarch64-apple-darwin.tar.gz",
+            ("macos", "x86_64"): "https://github.com/alexander-src/demo-tool/releases/download/v0.3.0/demo-tool-v0.3.0-x86_64-apple-darwin.tar.gz",
+            ("linux", "x86_64"): "https://github.com/alexander-src/demo-tool/releases/download/v0.3.0/demo-tool-v0.3.0-x86_64-unknown-linux-gnu.tar.gz",
+        }
+        src_url = "https://github.com/alexander-src/demo-tool/archive/refs/tags/v0.3.0.tar.gz"
+        updated = check_updates.render_updated_formula(
+            old_text,
+            old_version="0.2.0",
+            new_version="0.3.0",
+            sha256_by_url={src_url: "9" * 64},
+            sha256_by_asset={
+                "demo-tool-v0.3.0-aarch64-apple-darwin.tar.gz": "1" * 64,
+                "demo-tool-v0.3.0-x86_64-apple-darwin.tar.gz": "2" * 64,
+                "demo-tool-v0.3.0-x86_64-unknown-linux-gnu.tar.gz": "3" * 64,
+            },
+            platform_assets=platform_assets,
+        )
+        self.assertTrue(check_updates.has_source_fallback(updated))
+        self.assertEqual(updated.count('depends_on "rust" => :build'), 1)
+        self.assertIn('if File.exist?("Cargo.toml")', updated)
+        self.assertIn(platform_assets[("macos", "x86_64")], updated)
+        self.assertIn(src_url, updated)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "demo-tool.rb")
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(updated)
+            self.assertEqual(validate_formulas.validate_formula(path), 4)
+
+    def test_render_updated_readme_updates_platforms_column(self) -> None:
+        readme = (
+            "# homebrew-tap\n\n"
+            "## Formulas\n\n"
+            "| Formula | Version | Platforms | Description |\n"
+            "| --- | --- | --- | --- |\n"
+            "| `demo-tool` | `0.2.0` | Prebuilt macOS arm64 + Linux x86_64; Cargo source fallback on Intel macOS + Linux arm64 | Demo tool |\n"
+            "| `other` | `1.0.0` | Prebuilt macOS arm64 + Linux x86_64 | Other tool |\n"
+        )
+        updated = check_updates.render_updated_readme(
+            readme,
+            "demo-tool",
+            "0.3.0",
+            platforms=check_updates.ALL_PREBUILT_PLATFORMS_TEXT,
+        )
+        self.assertIn(
+            f"| `demo-tool` | `0.3.0` | {check_updates.ALL_PREBUILT_PLATFORMS_TEXT} | Demo tool |",
+            updated,
+        )
+        self.assertIn("| `other` | `1.0.0` | Prebuilt macOS arm64 + Linux x86_64 | Other tool |", updated)
+
+    def test_resolve_release_digests_api_digest_cross_check_and_mismatch(self) -> None:
+        mac_url = "https://example.test/demo-v0.3.0-aarch64-apple-darwin.tar.gz"
+        sums_url = "https://example.test/SHA256SUMS.txt"
+
+        # 1. GitHub API asset["digest"] resolves without any downloads when SHA256SUMS absent.
+        api_only_release = {
+            "assets": [
+                {
+                    "name": "demo-v0.3.0-aarch64-apple-darwin.tar.gz",
+                    "browser_download_url": mac_url,
+                    "digest": f"sha256:{'1' * 64}",
+                }
+            ]
+        }
+        downloaded: list[str] = []
+
+        def fail_download(url: str) -> bytes:
+            downloaded.append(url)
+            raise AssertionError(f"Should not download {url}")
+
+        by_url, by_asset = check_updates.resolve_release_digests(
+            [mac_url], api_only_release, downloader=fail_download
+        )
+        self.assertEqual(by_url, {})
+        self.assertEqual(by_asset, {"demo-v0.3.0-aarch64-apple-darwin.tar.gz": "1" * 64})
+        self.assertEqual(downloaded, [])
+
+        # 2. Both API digest and SHA256SUMS.txt agree (including SHA256SUMS.txt's own digest).
+        sums_bytes = f"{'1' * 64}  demo-v0.3.0-aarch64-apple-darwin.tar.gz\n".encode()
+        sums_sha = hashlib.sha256(sums_bytes).hexdigest()
+        matching_release = {
+            "assets": [
+                {
+                    "name": "demo-v0.3.0-aarch64-apple-darwin.tar.gz",
+                    "browser_download_url": mac_url,
+                    "digest": f"sha256:{'1' * 64}",
+                },
+                {
+                    "name": "SHA256SUMS.txt",
+                    "browser_download_url": sums_url,
+                    "digest": f"sha256:{sums_sha}",
+                },
+            ]
+        }
+        by_url, by_asset = check_updates.resolve_release_digests(
+            [mac_url], matching_release, downloader=lambda u: sums_bytes
+        )
+        self.assertEqual(by_url, {})
+        self.assertEqual(by_asset, {"demo-v0.3.0-aarch64-apple-darwin.tar.gz": "1" * 64})
+
+        # 3. API digest disagrees with SHA256SUMS.txt -> raises ValueError.
+        bad_sums_bytes = f"{'2' * 64}  demo-v0.3.0-aarch64-apple-darwin.tar.gz\n".encode()
+        mismatch_release = {
+            "assets": [
+                {
+                    "name": "demo-v0.3.0-aarch64-apple-darwin.tar.gz",
+                    "browser_download_url": mac_url,
+                    "digest": f"sha256:{'1' * 64}",
+                },
+                {
+                    "name": "SHA256SUMS.txt",
+                    "browser_download_url": sums_url,
+                    "digest": f"sha256:{hashlib.sha256(bad_sums_bytes).hexdigest()}",
+                },
+            ]
+        }
+        with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+            check_updates.resolve_release_digests(
+                [mac_url], mismatch_release, downloader=lambda u: bad_sums_bytes
+            )
+
+        # 4. Downloaded SHA256SUMS.txt bytes disagree with its own API digest.
+        with self.assertRaisesRegex(ValueError, "SHA-256 mismatch for 'SHA256SUMS.txt'"):
+            check_updates.resolve_release_digests(
+                [mac_url], matching_release, downloader=lambda u: b"tampered"
+            )
+
+        # 5. Malformed API digest raises ValueError.
+        malformed_release = {
+            "assets": [
+                {
+                    "name": "demo-v0.3.0-aarch64-apple-darwin.tar.gz",
+                    "browser_download_url": mac_url,
+                    "digest": "sha256:short",
+                }
+            ]
+        }
+        with self.assertRaisesRegex(ValueError, "Malformed GitHub API digest"):
+            check_updates.resolve_release_digests(
+                [mac_url], malformed_release, downloader=fail_download
+            )
+
+    def test_http_retry_backoff_and_non_retryable_404(self) -> None:
+        sleeps: list[float] = []
+        attempts = 0
+        payload = json.dumps({"tag_name": "v0.3.0", "assets": []}).encode()
+
+        def flaky_urlopen(req, timeout=30):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                hdrs = Message()
+                raise urllib.error.HTTPError(req.full_url, 429, "Too Many Requests", hdrs, None)
+            if attempts == 2:
+                hdrs = Message()
+                raise urllib.error.HTTPError(req.full_url, 503, "Service Unavailable", hdrs, None)
+            if attempts == 3:
+                raise urllib.error.URLError("temporary dns failure")
+            return _FakeResponse(payload)
+
+        with mock.patch("urllib.request.urlopen", side_effect=flaky_urlopen):
+            res = check_updates.fetch_latest_release(
+                "alexander-src/demo-tool",
+                max_retries=3,
+                backoff_base=0.1,
+                sleep_fn=sleeps.append,
+            )
+        self.assertEqual(res["tag_name"], "v0.3.0")
+        self.assertEqual(attempts, 4)
+        self.assertEqual(sleeps, [0.1, 0.2, 0.4])
+
+        # download_bytes retries on 502 and succeeds.
+        dl_sleeps: list[float] = []
+        dl_calls = 0
+
+        def flaky_download(req, timeout=60):
+            nonlocal dl_calls
+            dl_calls += 1
+            if dl_calls == 1:
+                raise urllib.error.HTTPError(req.full_url, 502, "Bad Gateway", Message(), None)
+            return _FakeResponse(b"ok-bytes")
+
+        with mock.patch("urllib.request.urlopen", side_effect=flaky_download):
+            data = check_updates.download_bytes(
+                "https://github.com/alexander-src/demo-tool/archive/refs/tags/v0.3.0.tar.gz",
+                max_retries=2,
+                backoff_base=0.05,
+                sleep_fn=dl_sleeps.append,
+            )
+        self.assertEqual(data, b"ok-bytes")
+        self.assertEqual(dl_calls, 2)
+        self.assertEqual(dl_sleeps, [0.05])
+
+        # HTTP 404 is not retried.
+        not_found_sleeps: list[float] = []
+        not_found_calls = 0
+
+        def always_404(req, timeout=30):
+            nonlocal not_found_calls
+            not_found_calls += 1
+            raise urllib.error.HTTPError(
+                req.full_url, 404, "Not Found", Message(), io.BytesIO()
+            )
+
+        with (
+            mock.patch("urllib.request.urlopen", side_effect=always_404),
+            self.assertRaises(urllib.error.HTTPError) as cm,
+        ):
+            check_updates.fetch_latest_release(
+                "alexander-src/missing",
+                max_retries=3,
+                backoff_base=0.1,
+                sleep_fn=not_found_sleeps.append,
+            )
+        cm.exception.close()
+        self.assertEqual(not_found_calls, 1)
+        self.assertEqual(not_found_sleeps, [])
+
+    def test_atomic_write_stages_promotes_and_rolls_back_zero_files_on_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            formula_dir = os.path.join(tmp, "Formula")
+            os.makedirs(formula_dir)
+            alpha_path = os.path.join(formula_dir, "alpha-cli.rb")
+            beta_path = os.path.join(formula_dir, "beta-cli.rb")
+            readme_path = os.path.join(tmp, "README.md")
+
+            alpha_orig = make_valid_formula(
+                name="alpha-cli", class_name="AlphaCli", version="0.2.0"
+            )
+            beta_orig = make_valid_formula(
+                name="beta-cli", class_name="BetaCli", version="0.1.0"
+            )
+            readme_orig = make_readme([("alpha-cli", "0.2.0"), ("beta-cli", "0.1.0")])
+
+            pathlib.Path(alpha_path).write_text(alpha_orig, encoding="utf-8")
+            pathlib.Path(beta_path).write_text(beta_orig, encoding="utf-8")
+            pathlib.Path(readme_path).write_text(readme_orig, encoding="utf-8")
+
+            alpha_release = {
+                "tag_name": "v0.3.0",
+                "html_url": "https://github.com/alexander-src/alpha-cli/releases/tag/v0.3.0",
+                "assets": [
+                    {
+                        "name": "alpha-cli-v0.3.0-aarch64-apple-darwin.tar.gz",
+                        "browser_download_url": "https://github.com/alexander-src/alpha-cli/releases/download/v0.3.0/alpha-cli-v0.3.0-aarch64-apple-darwin.tar.gz",
+                        "digest": f"sha256:{'1' * 64}",
+                    },
+                    {
+                        "name": "alpha-cli-v0.3.0-x86_64-apple-darwin.tar.gz",
+                        "browser_download_url": "https://github.com/alexander-src/alpha-cli/releases/download/v0.3.0/alpha-cli-v0.3.0-x86_64-apple-darwin.tar.gz",
+                        "digest": f"sha256:{'2' * 64}",
+                    },
+                    {
+                        "name": "alpha-cli-v0.3.0-x86_64-unknown-linux-gnu.tar.gz",
+                        "browser_download_url": "https://github.com/alexander-src/alpha-cli/releases/download/v0.3.0/alpha-cli-v0.3.0-x86_64-unknown-linux-gnu.tar.gz",
+                        "digest": f"sha256:{'3' * 64}",
+                    },
+                    {
+                        "name": "alpha-cli-v0.3.0-aarch64-unknown-linux-gnu.tar.gz",
+                        "browser_download_url": "https://github.com/alexander-src/alpha-cli/releases/download/v0.3.0/alpha-cli-v0.3.0-aarch64-unknown-linux-gnu.tar.gz",
+                        "digest": f"sha256:{'4' * 64}",
+                    },
+                ],
+            }
+            beta_bad_sums = f"{'9' * 64}  beta-cli-v0.2.0-aarch64-apple-darwin.tar.gz\n".encode()
+            beta_bad_release = {
+                "tag_name": "v0.2.0",
+                "html_url": "https://github.com/alexander-src/beta-cli/releases/tag/v0.2.0",
+                "assets": [
+                    {
+                        "name": "beta-cli-v0.2.0-aarch64-apple-darwin.tar.gz",
+                        "browser_download_url": "https://github.com/alexander-src/beta-cli/releases/download/v0.2.0/beta-cli-v0.2.0-aarch64-apple-darwin.tar.gz",
+                        "digest": f"sha256:{'8' * 64}",
+                    },
+                    {
+                        "name": "SHA256SUMS.txt",
+                        "browser_download_url": "https://example.test/beta-SHA256SUMS.txt",
+                        "digest": f"sha256:{hashlib.sha256(beta_bad_sums).hexdigest()}",
+                    },
+                ],
+            }
+
+            def fetch_with_beta_error(repo: str, token=None, timeout=30):
+                if repo == "alexander-src/alpha-cli":
+                    return alpha_release
+                return beta_bad_release
+
+            # 1. Second formula fails digest cross-check: ZERO files modified on disk.
+            err_buf = io.StringIO()
+            with (
+                mock.patch.object(
+                    check_updates, "fetch_latest_release", side_effect=fetch_with_beta_error
+                ),
+                mock.patch.object(check_updates, "download_bytes", return_value=beta_bad_sums),
+                redirect_stdout(io.StringIO()),
+                redirect_stderr(err_buf),
+            ):
+                rc = check_updates.main(
+                    ["--formula-dir", formula_dir, "--readme", readme_path, "--write"]
+                )
+            self.assertEqual(rc, 2)
+            self.assertIn("SHA-256 mismatch", err_buf.getvalue())
+            self.assertEqual(pathlib.Path(alpha_path).read_text(encoding="utf-8"), alpha_orig)
+            self.assertEqual(pathlib.Path(beta_path).read_text(encoding="utf-8"), beta_orig)
+            self.assertEqual(pathlib.Path(readme_path).read_text(encoding="utf-8"), readme_orig)
+            self.assertEqual(sorted(os.listdir(formula_dir)), ["alpha-cli.rb", "beta-cli.rb"])
+
+            # 2. Pre-write validation failure (README missing beta-cli): ZERO files modified on disk.
+            broken_readme = make_readme([("alpha-cli", "0.2.0")])
+            pathlib.Path(readme_path).write_text(broken_readme, encoding="utf-8")
+
+            def fetch_alpha_only_outdated(repo: str, token=None, timeout=30):
+                if repo == "alexander-src/alpha-cli":
+                    return alpha_release
+                return {"tag_name": "v0.1.0", "assets": []}
+
+            err_buf = io.StringIO()
+            with (
+                mock.patch.object(
+                    check_updates, "fetch_latest_release", side_effect=fetch_alpha_only_outdated
+                ),
+                redirect_stdout(io.StringIO()),
+                redirect_stderr(err_buf),
+            ):
+                rc = check_updates.main(
+                    ["--formula-dir", formula_dir, "--readme", readme_path, "--write"]
+                )
+            self.assertEqual(rc, 2)
+            self.assertIn("staged validation failed; no files written", err_buf.getvalue())
+            self.assertEqual(pathlib.Path(alpha_path).read_text(encoding="utf-8"), alpha_orig)
+            self.assertEqual(pathlib.Path(readme_path).read_text(encoding="utf-8"), broken_readme)
+
+            # 3. Valid README + 4-arch promotion commits atomically and leaves no temp files.
+            pathlib.Path(readme_path).write_text(readme_orig, encoding="utf-8")
+            out_buf = io.StringIO()
+            with (
+                mock.patch.object(
+                    check_updates, "fetch_latest_release", side_effect=fetch_alpha_only_outdated
+                ),
+                redirect_stdout(out_buf),
+            ):
+                rc = check_updates.main(
+                    ["--formula-dir", formula_dir, "--readme", readme_path, "--write"]
+                )
+            self.assertEqual(rc, 0)
+            self.assertEqual(validate_formulas.validate_tap(formula_dir, readme_path), (2, 8))
+            alpha_after = pathlib.Path(alpha_path).read_text(encoding="utf-8")
+            readme_after = pathlib.Path(readme_path).read_text(encoding="utf-8")
+            self.assertFalse(check_updates.has_source_fallback(alpha_after))
+            self.assertNotIn("Cargo.toml", alpha_after)
+            self.assertIn(
+                f"| `alpha-cli` | `0.3.0` | {check_updates.ALL_PREBUILT_PLATFORMS_TEXT} |",
+                readme_after,
+            )
+            self.assertEqual(sorted(os.listdir(formula_dir)), ["alpha-cli.rb", "beta-cli.rb"])
+            self.assertEqual(
+                sorted(p for p in os.listdir(tmp) if p.endswith(".tmp")),
+                [],
+            )
 
 
 if __name__ == "__main__":
