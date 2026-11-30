@@ -368,6 +368,30 @@ def validate_branch_alignment(
         f"{path}: missing (os, arch) branch coverage for {missing_targets}"
     )
 
+    seen_digests: dict[str, PlatformArtifact] = {}
+    for branch in branches:
+        prev = seen_digests.get(branch.sha256)
+        if prev is not None:
+            same_source_archive = (
+                prev.is_source_archive
+                and branch.is_source_archive
+                and prev.url == branch.url
+            )
+            same_universal_macos = (
+                prev.os_name == "macos"
+                and branch.os_name == "macos"
+                and prev.url == branch.url
+                and "universal" in posixpath.basename(
+                    urllib.parse.urlparse(branch.url).path
+                ).lower()
+            )
+            assert same_source_archive or same_universal_macos, (
+                f"{path}: duplicate sha256 {branch.sha256} shared by "
+                f"({prev.os_name}, {prev.arch}) and ({branch.os_name}, {branch.arch})"
+            )
+        else:
+            seen_digests[branch.sha256] = branch
+
     if not any(branch.is_source_archive for branch in branches):
         has_any_rust_dep = any(
             _RUST_BUILD_DEP_RE.match(_strip_ruby_comment(line).rstrip())
@@ -376,6 +400,32 @@ def validate_branch_alignment(
         assert not has_any_rust_dep, (
             f"{path}: prebuilt-only formula contains stray 'depends_on \"rust\" => :build'"
         )
+
+
+def extract_man1_installs(path: str, install_block: str, bin_name: str) -> list[str]:
+    """Extract and validate any man1.install targets declared in def install."""
+    allowed = {f"{bin_name}.1", f"man/{bin_name}.1"}
+    found: list[str] = []
+    seen: set[str] = set()
+
+    for raw_line in install_block.splitlines():
+        code = _strip_ruby_comment(raw_line).rstrip()
+        if not re.search(r"\bman1\.install\b", code):
+            continue
+        m = re.fullmatch(r'^\s*man1\.install\s+(["\'])([^"\']+)\1\s*$', code)
+        assert m, f"{path}: malformed man1.install line: {raw_line.strip()!r}"
+        relpath = m.group(2)
+        assert relpath in allowed, (
+            f"{path}: man1.install target {relpath!r} must be "
+            f"'{bin_name}.1' or 'man/{bin_name}.1'"
+        )
+        assert relpath not in seen, (
+            f"{path}: duplicate man1.install target {relpath!r}"
+        )
+        seen.add(relpath)
+        found.append(relpath)
+
+    return found
 
 
 def _is_safe_tar_relpath(raw_path: str) -> bool:
@@ -499,13 +549,38 @@ def validate_binary_header(
     raise AssertionError(f"{context}: unsupported OS {expected_os!r}")
 
 
+def extract_archive_relpaths(
+    members: list[tarfile.TarInfo],
+) -> dict[str, tarfile.TarInfo]:
+    """Return archive regular-file paths relative to Homebrew's unpacked root directory."""
+    file_entries: list[tuple[str, tarfile.TarInfo]] = []
+    for member in members:
+        if not member.isfile():
+            continue
+        norm = posixpath.normpath(member.name).removeprefix("./")
+        file_entries.append((norm, member))
+
+    if file_entries and all("/" in p for p, _ in file_entries):
+        top_dirs = {p.split("/", 1)[0] for p, _ in file_entries}
+        if len(top_dirs) == 1 and next(iter(top_dirs)) not in {
+            "man",
+            "bin",
+            "share",
+            "doc",
+        }:
+            return {p.split("/", 1)[1]: m for p, m in file_entries}
+
+    return dict(file_entries)
+
+
 def validate_archive_bytes(
     data: bytes,
     binary_name: str,
     branch: PlatformArtifact,
     context: str,
+    expected_manpages: tuple[str, ...] | list[str] = (),
 ) -> None:
-    """Inspect a downloaded .tar.gz archive for path safety and Cargo.toml or binary headers."""
+    """Inspect a downloaded .tar.gz archive for path safety, Cargo.toml, binary headers, and manpages."""
     try:
         with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tar:
             members = validate_tar_safety(tar, context)
@@ -517,6 +592,17 @@ def validate_archive_bytes(
                 )
                 assert has_cargo, f"{context}: source archive does not contain Cargo.toml"
                 return
+
+            relpaths = extract_archive_relpaths(members)
+            for man_relpath in expected_manpages:
+                man_member = relpaths.get(man_relpath)
+                assert man_member is not None, (
+                    f"{context}: prebuilt archive does not contain declared manpage "
+                    f"'{man_relpath}'"
+                )
+                assert man_member.size > 0, (
+                    f"{context}: declared manpage '{man_relpath}' is empty"
+                )
 
             bin_member = next(
                 (
@@ -617,7 +703,11 @@ def validate_formula(path: str, verify_sha: bool = False) -> int:
         r'^\s*homepage\s+"https://[^"]+"', text, re.MULTILINE
     ), f"{path}: missing https homepage"
     assert re.search(r'^\s*license\s+"[^"]+"', text, re.MULTILINE), f"{path}: missing license"
-    assert re.search(r"^\s*def\s+install\b", text, re.MULTILINE), f"{path}: missing def install"
+    install_block = extract_ruby_block(text, r"^\s*def\s+install\b")
+    assert install_block is not None, f"{path}: missing or unclosed def install block"
+
+    bin_name = formula_name(path)
+    expected_manpages = extract_man1_installs(path, install_block, bin_name)
 
     test_block = extract_ruby_block(text, r"^\s*test\s+do\b")
     assert test_block is not None, f"{path}: missing or unclosed test do block"
@@ -656,7 +746,6 @@ def validate_formula(path: str, verify_sha: bool = False) -> int:
     )
     validate_branch_alignment(path, text, branches)
 
-    bin_name = formula_name(path)
     downloaded_cache: dict[str, bytes] = {}
     for branch in branches:
         assert f"v{version}" in branch.url, (
@@ -684,6 +773,7 @@ def validate_formula(path: str, verify_sha: bool = False) -> int:
                 binary_name=bin_name,
                 branch=branch,
                 context=f"{path} [{branch.os_name}/{branch.arch}]",
+                expected_manpages=expected_manpages,
             )
     return len(pairs)
 

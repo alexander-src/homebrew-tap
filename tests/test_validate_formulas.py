@@ -914,16 +914,27 @@ class TestCheckUpdates(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertIn("UP-TO-DATE", out.getvalue())
 
-            # 2. Outdated --check --json returns 1 and reports drift.
+            # 2. Outdated --check --json returns 1 and reports drift + asset summary.
             sums_url = "https://github.com/alexander-src/demo-tool/releases/download/v0.3.0/SHA256SUMS.txt"
+            mac_url = "https://github.com/alexander-src/demo-tool/releases/download/v0.3.0/demo-tool-v0.3.0-aarch64-apple-darwin.tar.gz"
             src_url = "https://github.com/alexander-src/demo-tool/archive/refs/tags/v0.3.0.tar.gz"
+            mac_tar_bytes = make_targz_bytes(
+                {"demo-tool-v0.3.0-aarch64-apple-darwin/demo-tool": make_macho64_header(0x0100000C)}
+            )
+            mac_sha = hashlib.sha256(mac_tar_bytes).hexdigest()
             outdated_release = {
                 "tag_name": "v0.3.0",
                 "html_url": "https://github.com/alexander-src/demo-tool/releases/tag/v0.3.0",
-                "assets": [{"name": "SHA256SUMS.txt", "browser_download_url": sums_url}],
+                "assets": [
+                    {"name": "SHA256SUMS.txt", "browser_download_url": sums_url},
+                    {
+                        "name": "demo-tool-v0.3.0-aarch64-apple-darwin.tar.gz",
+                        "browser_download_url": mac_url,
+                    },
+                ],
             }
             sums_bytes = (
-                f"{'1' * 64}  demo-tool-v0.3.0-aarch64-apple-darwin.tar.gz\n"
+                f"{mac_sha}  demo-tool-v0.3.0-aarch64-apple-darwin.tar.gz\n"
                 f"{'2' * 64}  demo-tool-v0.3.0-x86_64-unknown-linux-gnu.tar.gz\n"
             ).encode()
             src_bytes = b"source-0.3.0"
@@ -933,6 +944,8 @@ class TestCheckUpdates(unittest.TestCase):
                     return sums_bytes
                 if url == src_url:
                     return src_bytes
+                if url == mac_url:
+                    return mac_tar_bytes
                 raise AssertionError(f"Unexpected URL: {url}")
 
             out = io.StringIO()
@@ -956,6 +969,12 @@ class TestCheckUpdates(unittest.TestCase):
             payload = json.loads(out.getvalue())
             self.assertEqual(payload[0]["status"], "outdated")
             self.assertEqual(payload[0]["latest_version"], "0.3.0")
+            self.assertEqual(payload[0]["assets"]["total"], 2)
+            self.assertTrue(payload[0]["assets"]["has_sha256sums"])
+            self.assertEqual(
+                payload[0]["assets"]["prebuilt_platforms"],
+                {"macos/arm64": "demo-tool-v0.3.0-aarch64-apple-darwin.tar.gz"},
+            )
 
             # 3. --dry-run prints diff without modifying disk.
             out = io.StringIO()
@@ -1479,14 +1498,20 @@ end
             pathlib.Path(beta_path).write_text(beta_orig, encoding="utf-8")
             pathlib.Path(readme_path).write_text(readme_orig, encoding="utf-8")
 
+            alpha_mac_url = "https://github.com/alexander-src/alpha-cli/releases/download/v0.3.0/alpha-cli-v0.3.0-aarch64-apple-darwin.tar.gz"
+            alpha_mac_tar = make_targz_bytes(
+                {"alpha-cli-v0.3.0-aarch64-apple-darwin/alpha-cli": make_macho64_header(0x0100000C)}
+            )
+            alpha_mac_sha = hashlib.sha256(alpha_mac_tar).hexdigest()
+
             alpha_release = {
                 "tag_name": "v0.3.0",
                 "html_url": "https://github.com/alexander-src/alpha-cli/releases/tag/v0.3.0",
                 "assets": [
                     {
                         "name": "alpha-cli-v0.3.0-aarch64-apple-darwin.tar.gz",
-                        "browser_download_url": "https://github.com/alexander-src/alpha-cli/releases/download/v0.3.0/alpha-cli-v0.3.0-aarch64-apple-darwin.tar.gz",
-                        "digest": f"sha256:{'1' * 64}",
+                        "browser_download_url": alpha_mac_url,
+                        "digest": f"sha256:{alpha_mac_sha}",
                     },
                     {
                         "name": "alpha-cli-v0.3.0-x86_64-apple-darwin.tar.gz",
@@ -1523,6 +1548,13 @@ end
                 ],
             }
 
+            def fake_atomic_download(url: str, token=None, timeout=60) -> bytes:
+                if url == alpha_mac_url:
+                    return alpha_mac_tar
+                if url == "https://example.test/beta-SHA256SUMS.txt":
+                    return beta_bad_sums
+                raise AssertionError(f"Unexpected download URL: {url}")
+
             def fetch_with_beta_error(repo: str, token=None, timeout=30):
                 if repo == "alexander-src/alpha-cli":
                     return alpha_release
@@ -1534,7 +1566,9 @@ end
                 mock.patch.object(
                     check_updates, "fetch_latest_release", side_effect=fetch_with_beta_error
                 ),
-                mock.patch.object(check_updates, "download_bytes", return_value=beta_bad_sums),
+                mock.patch.object(
+                    check_updates, "download_bytes", side_effect=fake_atomic_download
+                ),
                 redirect_stdout(io.StringIO()),
                 redirect_stderr(err_buf),
             ):
@@ -1562,6 +1596,9 @@ end
                 mock.patch.object(
                     check_updates, "fetch_latest_release", side_effect=fetch_alpha_only_outdated
                 ),
+                mock.patch.object(
+                    check_updates, "download_bytes", side_effect=fake_atomic_download
+                ),
                 redirect_stdout(io.StringIO()),
                 redirect_stderr(err_buf),
             ):
@@ -1579,6 +1616,9 @@ end
             with (
                 mock.patch.object(
                     check_updates, "fetch_latest_release", side_effect=fetch_alpha_only_outdated
+                ),
+                mock.patch.object(
+                    check_updates, "download_bytes", side_effect=fake_atomic_download
                 ),
                 redirect_stdout(out_buf),
             ):
@@ -1600,6 +1640,238 @@ end
                 sorted(p for p in os.listdir(tmp) if p.endswith(".tmp")),
                 [],
             )
+
+    def test_detect_manpage_in_archive_and_install_idempotency(self) -> None:
+        # 1. Nested single top-level directory with <name>.1
+        tar_root_man = make_targz_bytes(
+            {
+                "demo-tool-v0.4.0/demo-tool": make_elf64_header(62),
+                "demo-tool-v0.4.0/demo-tool.1": b".TH DEMO-TOOL 1\n",
+            }
+        )
+        self.assertEqual(
+            check_updates.detect_manpage_in_archive(tar_root_man, "demo-tool"),
+            "demo-tool.1",
+        )
+
+        # 2. Nested single top-level directory with man/<name>.1
+        tar_subdir_man = make_targz_bytes(
+            {
+                "demo-tool-v0.4.0/demo-tool": make_elf64_header(62),
+                "demo-tool-v0.4.0/man/demo-tool.1": b".TH DEMO-TOOL 1\n",
+            }
+        )
+        self.assertEqual(
+            check_updates.detect_manpage_in_archive(tar_subdir_man, "demo-tool"),
+            "man/demo-tool.1",
+        )
+
+        # 3. Flat archive (oa layout) with ./oa.1
+        tar_flat_man = make_targz_bytes(
+            {
+                "./oa": make_elf64_header(62),
+                "./oa.1": b".TH OA 1\n",
+            }
+        )
+        self.assertEqual(check_updates.detect_manpage_in_archive(tar_flat_man, "oa"), "oa.1")
+
+        # 4. No manpage or empty manpage returns None
+        tar_no_man = make_targz_bytes({"./oa": make_elf64_header(62)})
+        self.assertIsNone(check_updates.detect_manpage_in_archive(tar_no_man, "oa"))
+        tar_empty_man = make_targz_bytes({"./oa": make_elf64_header(62), "./oa.1": b""})
+        self.assertIsNone(check_updates.detect_manpage_in_archive(tar_empty_man, "oa"))
+
+        # 5. ensure_manpage_install adds once, stays idempotent, and updates path if moved.
+        oa_text = (REPO_ROOT / "Formula" / "oa.rb").read_text(encoding="utf-8")
+        once = check_updates.ensure_manpage_install(oa_text, "oa.1")
+        self.assertIn('  def install\n    bin.install "oa"\n    man1.install "oa.1"\n  end', once)
+        twice = check_updates.ensure_manpage_install(once, "oa.1")
+        self.assertEqual(once, twice)
+
+        moved = check_updates.ensure_manpage_install(once, "man/oa.1")
+        self.assertEqual(moved.count("man1.install"), 1)
+        self.assertIn('man1.install "man/oa.1"', moved)
+
+        # 6. detect_release_manpage verifies SHA-256 against expected digest.
+        url = "https://example.test/demo-tool-v0.4.0-x86_64-unknown-linux-gnu.tar.gz"
+        good_sha = hashlib.sha256(tar_root_man).hexdigest()
+        self.assertEqual(
+            check_updates.detect_release_manpage(
+                [url],
+                "demo-tool",
+                expected_digests_by_url={url: good_sha},
+                downloader=lambda _: tar_root_man,
+            ),
+            "demo-tool.1",
+        )
+        with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+            check_updates.detect_release_manpage(
+                [url],
+                "demo-tool",
+                expected_digests_by_url={url: "0" * 64},
+                downloader=lambda _: tar_root_man,
+            )
+
+    def test_write_mode_automatically_adds_man1_install_when_tarball_has_manpage(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            formula_dir = os.path.join(tmp, "Formula")
+            os.makedirs(formula_dir)
+            oa_path = os.path.join(formula_dir, "oa.rb")
+            readme_path = os.path.join(tmp, "README.md")
+
+            oa_orig = (REPO_ROOT / "Formula" / "oa.rb").read_text(encoding="utf-8")
+            old_ver = check_updates.extract_formula_metadata(str(REPO_ROOT / "Formula" / "oa.rb"), oa_orig).version
+            new_ver = "99.0.0"
+            pathlib.Path(oa_path).write_text(oa_orig, encoding="utf-8")
+            pathlib.Path(readme_path).write_text(make_readme([("oa", old_ver)]), encoding="utf-8")
+
+            mac_arm_url = f"https://github.com/alexander-src/oa/releases/download/v{new_ver}/oa-macos-arm64.tar.gz"
+            mac_arm_tar = make_targz_bytes(
+                {"./oa": make_macho64_header(0x0100000C), "./oa.1": b".TH OA 1\n"}
+            )
+            mac_arm_sha = hashlib.sha256(mac_arm_tar).hexdigest()
+
+            release = {
+                "tag_name": f"v{new_ver}",
+                "html_url": f"https://github.com/alexander-src/oa/releases/tag/v{new_ver}",
+                "assets": [
+                    {
+                        "name": "oa-macos-arm64.tar.gz",
+                        "browser_download_url": mac_arm_url,
+                        "digest": f"sha256:{mac_arm_sha}",
+                    },
+                    {
+                        "name": "oa-macos-x86_64.tar.gz",
+                        "browser_download_url": f"https://github.com/alexander-src/oa/releases/download/v{new_ver}/oa-macos-x86_64.tar.gz",
+                        "digest": f"sha256:{'2' * 64}",
+                    },
+                    {
+                        "name": "oa-linux-aarch64.tar.gz",
+                        "browser_download_url": f"https://github.com/alexander-src/oa/releases/download/v{new_ver}/oa-linux-aarch64.tar.gz",
+                        "digest": f"sha256:{'3' * 64}",
+                    },
+                    {
+                        "name": "oa-linux-x86_64.tar.gz",
+                        "browser_download_url": f"https://github.com/alexander-src/oa/releases/download/v{new_ver}/oa-linux-x86_64.tar.gz",
+                        "digest": f"sha256:{'4' * 64}",
+                    },
+                ],
+            }
+
+            with (
+                mock.patch.object(check_updates, "fetch_latest_release", return_value=release),
+                mock.patch.object(check_updates, "download_bytes", return_value=mac_arm_tar),
+                redirect_stdout(io.StringIO()),
+            ):
+                rc = check_updates.main(
+                    ["--formula-dir", formula_dir, "--readme", readme_path, "--write"]
+                )
+            self.assertEqual(rc, 0)
+            updated_text = pathlib.Path(oa_path).read_text(encoding="utf-8")
+            self.assertIn('    bin.install "oa"\n    man1.install "oa.1"\n', updated_text)
+            self.assertEqual(validate_formulas.validate_tap(formula_dir, readme_path), (1, 4))
+
+    def test_validate_rejects_duplicate_sha256_across_prebuilt_branches(self) -> None:
+        oa_text = (REPO_ROOT / "Formula" / "oa.rb").read_text(encoding="utf-8")
+        branches = validate_formulas.parse_platform_branches(oa_text)
+        # Copy macOS arm64 sha256 onto macOS x86_64 branch.
+        dup_macos = oa_text.replace(branches[1].sha256, branches[0].sha256, 1)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "oa.rb")
+            pathlib.Path(path).write_text(dup_macos, encoding="utf-8")
+            with self.assertRaisesRegex(
+                AssertionError, r"duplicate sha256 .* shared by \(macos, arm64\) and \(macos, x86_64\)"
+            ):
+                validate_formulas.validate_formula(path)
+
+        # Copy prebuilt macOS arm64 sha256 onto a source-fallback branch.
+        dup_mixed = make_valid_formula(sha_mac_arm=SHA_A, sha_mac_intel=SHA_A, sha_lin_arm=SHA_A)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "demo-tool.rb")
+            pathlib.Path(path).write_text(dup_mixed, encoding="utf-8")
+            with self.assertRaisesRegex(AssertionError, r"duplicate sha256"):
+                validate_formulas.validate_formula(path)
+
+    def test_validate_man1_install_static_and_tarball_verification(self) -> None:
+        oa_text = (REPO_ROOT / "Formula" / "oa.rb").read_text(encoding="utf-8")
+
+        # Valid man1.install passes static validation.
+        for valid_line in ('    man1.install "oa.1"\n', '    man1.install "man/oa.1"\n'):
+            with self.subTest(valid_line=valid_line):
+                with_man = oa_text.replace(
+                    '    bin.install "oa"\n',
+                    f'    bin.install "oa"\n{valid_line}',
+                )
+                with tempfile.TemporaryDirectory() as tmp:
+                    path = os.path.join(tmp, "oa.rb")
+                    pathlib.Path(path).write_text(with_man, encoding="utf-8")
+                    self.assertEqual(validate_formulas.validate_formula(path), 4)
+
+        # Invalid target name, wrong section, traversal, duplicate, or malformed syntax fails.
+        for bad_line, pattern in (
+            ('    man1.install "other.1"\n', r"must be 'oa\.1' or 'man/oa\.1'"),
+            ('    man1.install "oa.2"\n', r"must be 'oa\.1' or 'man/oa\.1'"),
+            ('    man1.install "../oa.1"\n', r"must be 'oa\.1' or 'man/oa\.1'"),
+            ('    man1.install "oa.1"\n    man1.install "oa.1"\n', r"duplicate man1\.install"),
+            ('    man1.install Dir["*.1"]\n', r"malformed man1\.install"),
+        ):
+            with self.subTest(bad_line=bad_line):
+                broken = oa_text.replace(
+                    '    bin.install "oa"\n',
+                    f'    bin.install "oa"\n{bad_line}',
+                )
+                with tempfile.TemporaryDirectory() as tmp:
+                    path = os.path.join(tmp, "oa.rb")
+                    pathlib.Path(path).write_text(broken, encoding="utf-8")
+                    with self.assertRaisesRegex(AssertionError, pattern):
+                        validate_formulas.validate_formula(path)
+
+        # During --verify-sha, tarball MUST include the declared manpage.
+        branch = validate_formulas.PlatformArtifact(
+            os_name="linux",
+            arch="x86_64",
+            url="https://example.test/oa-linux-x86_64.tar.gz",
+            sha256=SHA_A,
+            is_source_archive=False,
+            has_rust_build_dep=False,
+        )
+        tar_with_man = make_targz_bytes(
+            {"./oa": make_elf64_header(62), "./oa.1": b".TH OA 1\n"}
+        )
+        validate_formulas.validate_archive_bytes(
+            tar_with_man, "oa", branch, "ctx", expected_manpages=["oa.1"]
+        )
+
+        tar_missing_man = make_targz_bytes({"./oa": make_elf64_header(62)})
+        with self.assertRaisesRegex(AssertionError, "does not contain declared manpage 'oa.1'"):
+            validate_formulas.validate_archive_bytes(
+                tar_missing_man, "oa", branch, "ctx", expected_manpages=["oa.1"]
+            )
+
+        tar_empty_man = make_targz_bytes({"./oa": make_elf64_header(62), "./oa.1": b""})
+        with self.assertRaisesRegex(AssertionError, "declared manpage 'oa.1' is empty"):
+            validate_formulas.validate_archive_bytes(
+                tar_empty_man, "oa", branch, "ctx", expected_manpages=["oa.1"]
+            )
+
+    def test_validate_formulas_cli_fails_cleanly_on_readme_version_mismatch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            formula_dir = os.path.join(tmp, "Formula")
+            os.makedirs(formula_dir)
+            pathlib.Path(os.path.join(formula_dir, "demo-tool.rb")).write_text(
+                make_valid_formula(version="0.2.0"), encoding="utf-8"
+            )
+            readme_path = os.path.join(tmp, "README.md")
+            pathlib.Path(readme_path).write_text(
+                make_readme([("demo-tool", "0.1.0")]), encoding="utf-8"
+            )
+            err = io.StringIO()
+            with redirect_stderr(err):
+                rc = validate_formulas.main(
+                    ["--formula-dir", formula_dir, "--readme", readme_path]
+                )
+            self.assertEqual(rc, 1)
+            self.assertIn("version drift detected: demo-tool", err.getvalue())
 
 
 if __name__ == "__main__":

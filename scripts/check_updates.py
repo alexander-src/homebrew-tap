@@ -7,11 +7,14 @@ import dataclasses
 import difflib
 import glob
 import hashlib
+import io
 import json
 import os
+import posixpath
 import re
 import shutil
 import sys
+import tarfile
 import tempfile
 import textwrap
 import time
@@ -570,6 +573,127 @@ def _replace_version_in_test_block(text: str, old_ver: str, new_ver: str) -> str
     return "".join(lines[:start_idx]) + updated_block + "".join(lines[end_idx + 1 :])
 
 
+def detect_manpage_in_archive(data: bytes, formula_name: str) -> str | None:
+    """Return '<name>.1' or 'man/<name>.1' if present and non-empty in a .tar.gz archive."""
+    try:
+        with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tar:
+            members = tar.getmembers()
+            relpaths = validate_formulas.extract_archive_relpaths(members)
+    except tarfile.TarError as exc:
+        raise ValueError(f"Invalid gzip tar archive while checking manpages: {exc}") from exc
+
+    for candidate in (f"{formula_name}.1", f"man/{formula_name}.1"):
+        member = relpaths.get(candidate)
+        if member is not None and member.size > 0:
+            return candidate
+    return None
+
+
+def detect_release_manpage(
+    urls: Iterable[str],
+    formula_name: str,
+    expected_digests_by_url: Mapping[str, str] | None = None,
+    expected_digests_by_asset: Mapping[str, str] | None = None,
+    downloader: Callable[[str], bytes] | None = None,
+    token: str | None = None,
+) -> str | None:
+    """Inspect one prebuilt .tar.gz from a release to detect a bundled man1 page."""
+    prebuilt_url = next(
+        (
+            url
+            for url in urls
+            if "/archive/refs/tags/" not in url
+            and urllib.parse.urlparse(url).path.lower().endswith(".tar.gz")
+        ),
+        None,
+    )
+    if prebuilt_url is None:
+        return None
+
+    fetch = downloader or (lambda u: download_bytes(u, token=token))
+    data = fetch(prebuilt_url)
+
+    by_url = {k: v.lower() for k, v in (expected_digests_by_url or {}).items()}
+    by_asset = {
+        os.path.basename(k): v.lower()
+        for k, v in (expected_digests_by_asset or {}).items()
+    }
+    asset_name = os.path.basename(urllib.parse.urlparse(prebuilt_url).path)
+    expected_sha = by_url.get(prebuilt_url) or by_asset.get(asset_name)
+    if expected_sha is not None:
+        actual_sha = hashlib.sha256(data).hexdigest()
+        if actual_sha != expected_sha:
+            raise ValueError(
+                f"SHA-256 mismatch while inspecting {prebuilt_url}: "
+                f"got {actual_sha}, expected {expected_sha}"
+            )
+
+    return detect_manpage_in_archive(data, formula_name)
+
+
+def ensure_manpage_install(text: str, manpage_relpath: str) -> str:
+    """Idempotently ensure def install contains man1.install for manpage_relpath."""
+    relpath = manpage_relpath.strip()
+    if not relpath or not relpath.endswith(".1"):
+        raise ValueError(f"Invalid manpage relative path: {manpage_relpath!r}")
+    basename = posixpath.basename(relpath)
+
+    lines = text.splitlines(keepends=True)
+    start_idx: int | None = None
+    end_idx: int | None = None
+    for idx, line in enumerate(lines):
+        if re.match(r"^[ \t]*def\s+install\b", line):
+            start_idx = idx
+            depth = 1
+            for j in range(idx + 1, len(lines)):
+                code = lines[j].rstrip("\r\n")
+                stripped = code.lstrip()
+                if not stripped or stripped.startswith("#"):
+                    continue
+                if _RUBY_END_RE.match(code):
+                    depth -= 1
+                    if depth == 0:
+                        end_idx = j
+                        break
+                elif _RUBY_BLOCK_OPEN_RE.match(code) or _RUBY_DO_OPEN_RE.search(code):
+                    depth += 1
+            break
+
+    if start_idx is None or end_idx is None:
+        return text
+
+    existing_man_re = re.compile(
+        r'^([ \t]*man1\.install\s+)(["\'])([^"\']+)\2([ \t]*\r?\n?)$'
+    )
+    bin_install_idx: int | None = None
+    bin_install_indent = "    "
+
+    for idx in range(start_idx + 1, end_idx):
+        m = existing_man_re.match(lines[idx])
+        if m:
+            existing_target = m.group(3)
+            if existing_target == relpath:
+                return text
+            if posixpath.basename(existing_target) == basename:
+                lines[idx] = f'{m.group(1)}"{relpath}"{m.group(4)}'
+                return "".join(lines)
+        bin_m = re.match(r"^([ \t]*)bin\.install\b", lines[idx])
+        if bin_m:
+            bin_install_idx = idx
+            bin_install_indent = bin_m.group(1)
+
+    if bin_install_idx is not None:
+        insert_at = bin_install_idx + 1
+        indent = bin_install_indent
+    else:
+        def_indent_m = re.match(r"^([ \t]*)", lines[start_idx])
+        indent = (def_indent_m.group(1) if def_indent_m else "") + "  "
+        insert_at = end_idx
+
+    lines.insert(insert_at, f'{indent}man1.install "{relpath}"\n')
+    return "".join(lines)
+
+
 def render_updated_formula(
     text: str,
     old_version: str,
@@ -577,6 +701,7 @@ def render_updated_formula(
     sha256_by_url: Mapping[str, str] | None = None,
     sha256_by_asset: Mapping[str, str] | None = None,
     platform_assets: Mapping[tuple[str, str], str] | None = None,
+    manpage_path: str | None = None,
 ) -> str:
     """Return formula source updated from old_version to new_version with verified digests."""
     old_ver = normalize_version(old_version)
@@ -660,6 +785,9 @@ def render_updated_formula(
         updated, pair_count = _URL_SHA_PAIR_RE.subn(_replace_pair, updated)
         if pair_count == 0:
             raise ValueError("Formula contains no (url, sha256) pairs to update")
+
+    if manpage_path is not None:
+        updated = ensure_manpage_install(updated, manpage_path)
 
     updated = _replace_version_in_test_block(updated, old_ver, new_ver)
     return updated
@@ -1010,6 +1138,46 @@ def check_formulas(
     return results
 
 
+def summarize_release_assets(release_data: Mapping[str, object]) -> dict[str, object]:
+    """Return a machine-readable summary of release assets and matched platforms."""
+    platform_assets = match_release_platform_assets(release_data)
+    raw_assets = release_data.get("assets", [])
+    asset_list = raw_assets if isinstance(raw_assets, list) else []
+    has_sha256sums = any(
+        isinstance(asset, Mapping)
+        and str(asset.get("name", "")).upper() in _SUMS_ASSET_NAMES
+        for asset in asset_list
+    )
+    prebuilt_platforms = {
+        f"{os_name}/{arch}": os.path.basename(urllib.parse.urlparse(url).path)
+        for (os_name, arch), url in sorted(platform_assets.items())
+    }
+    return {
+        "total": len(asset_list),
+        "prebuilt_platforms": prebuilt_platforms,
+        "has_sha256sums": has_sha256sums,
+    }
+
+
+def build_json_report(
+    checked: Iterable[tuple[UpdateCheckResult, Mapping[str, object]]],
+) -> list[dict[str, object]]:
+    """Build the JSON payload emitted by check_updates.py --json."""
+    return [
+        {
+            "formula": res.formula.name,
+            "repo": res.formula.repo,
+            "current_version": res.formula.version,
+            "latest_version": res.latest_version,
+            "latest_tag": res.latest_tag,
+            "status": res.status,
+            "release_url": res.release_url,
+            "assets": summarize_release_assets(rel),
+        }
+        for res, rel in checked
+    ]
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -1081,25 +1249,15 @@ def main(argv: list[str] | None = None) -> int:
     try:
         checked = check_formulas(formula_paths)
     except (urllib.error.URLError, TimeoutError, OSError, ValueError, KeyError) as exc:
+        if isinstance(exc, urllib.error.HTTPError):
+            exc.close()
         print(f"ERROR: failed to check releases: {exc}", file=sys.stderr)
         return 2
 
     outdated = [(res, rel) for res, rel in checked if res.comparison < 0]
 
     if args.as_json:
-        payload = [
-            {
-                "formula": res.formula.name,
-                "repo": res.formula.repo,
-                "current_version": res.formula.version,
-                "latest_version": res.latest_version,
-                "latest_tag": res.latest_tag,
-                "status": res.status,
-                "release_url": res.release_url,
-            }
-            for res, _ in checked
-        ]
-        print(json.dumps(payload, indent=2))
+        print(json.dumps(build_json_report(checked), indent=2))
     else:
         for res, _ in checked:
             if res.comparison < 0:
@@ -1143,6 +1301,12 @@ def main(argv: list[str] | None = None) -> int:
             )
             try:
                 by_url, by_asset = resolve_release_digests(planned_urls, rel)
+                manpage_path = detect_release_manpage(
+                    planned_urls,
+                    formula_name=meta.name,
+                    expected_digests_by_url=by_url,
+                    expected_digests_by_asset=by_asset,
+                )
                 new_text = render_updated_formula(
                     old_text,
                     old_version=meta.version,
@@ -1150,8 +1314,11 @@ def main(argv: list[str] | None = None) -> int:
                     sha256_by_url=by_url,
                     sha256_by_asset=by_asset,
                     platform_assets=platform_assets,
+                    manpage_path=manpage_path,
                 )
             except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+                if isinstance(exc, urllib.error.HTTPError):
+                    exc.close()
                 print(
                     f"ERROR: failed to render update for {meta.name}: {exc}",
                     file=sys.stderr,
@@ -1178,26 +1345,27 @@ def main(argv: list[str] | None = None) -> int:
                     pass
 
         if args.dry_run:
-            for path, new_text in staged_formulas.items():
-                diff = difflib.unified_diff(
-                    originals[path].splitlines(keepends=True),
-                    new_text.splitlines(keepends=True),
-                    fromfile=path,
-                    tofile=path,
-                )
-                sys.stdout.writelines(diff)
-            if (
-                readme_text is not None
-                and updated_readme is not None
-                and updated_readme != readme_text
-            ):
-                diff = difflib.unified_diff(
-                    readme_text.splitlines(keepends=True),
-                    updated_readme.splitlines(keepends=True),
-                    fromfile=args.readme,
-                    tofile=args.readme,
-                )
-                sys.stdout.writelines(diff)
+            if not args.as_json:
+                for path, new_text in staged_formulas.items():
+                    diff = difflib.unified_diff(
+                        originals[path].splitlines(keepends=True),
+                        new_text.splitlines(keepends=True),
+                        fromfile=path,
+                        tofile=path,
+                    )
+                    sys.stdout.writelines(diff)
+                if (
+                    readme_text is not None
+                    and updated_readme is not None
+                    and updated_readme != readme_text
+                ):
+                    diff = difflib.unified_diff(
+                        readme_text.splitlines(keepends=True),
+                        updated_readme.splitlines(keepends=True),
+                        fromfile=args.readme,
+                        tofile=args.readme,
+                    )
+                    sys.stdout.writelines(diff)
         elif args.write:
             try:
                 validate_staged_changes(
@@ -1227,10 +1395,11 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"ERROR: failed to commit staged updates: {exc}", file=sys.stderr)
                 return 2
 
-            for path in staged_formulas:
-                print(f"UPDATED    {path} -> {updated_versions[path]}")
-            if args.readme in files_to_commit:
-                print(f"UPDATED    {args.readme}")
+            if not args.as_json:
+                for path in staged_formulas:
+                    print(f"UPDATED    {path} -> {updated_versions[path]}")
+                if args.readme in files_to_commit:
+                    print(f"UPDATED    {args.readme}")
 
     if args.check and outdated:
         return 1
