@@ -10,17 +10,32 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import sys
+import tempfile
+import textwrap
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable, Iterable, Mapping
 
+try:
+    import validate_formulas
+except ImportError:  # pragma: no cover
+    from scripts import validate_formulas  # type: ignore[no-redef]
+
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_API_DIGEST_RE = re.compile(r"^sha256:([0-9a-fA-F]{64})$")
 _SHA256SUM_LINE_RE = re.compile(r"^([0-9a-fA-F]{64})\s+\*?(.+)$")
 _VERSION_LINE_RE = re.compile(r'^([ \t]*version\s+")([^"]+)(")', re.MULTILINE)
 _HOMEPAGE_LINE_RE = re.compile(r'^[ \t]*homepage\s+"(https://[^"]+)"', re.MULTILINE)
 _GITHUB_REPO_RE = re.compile(r"^https://github\.com/([^/]+/[^/\s#?]+)")
+_URL_LINE_CAPTURE_RE = re.compile(r'^([ \t]*url\s+")(https://[^"]+)(")([ \t]*\r?\n?)$')
+_SHA_LINE_CAPTURE_RE = re.compile(
+    r'^([ \t]*sha256\s+")([0-9a-fA-F]{64})(")([ \t]*\r?\n?)$'
+)
+_RUST_BUILD_DEP_RE = re.compile(r'^[ \t]*depends_on\s+"rust"\s*=>\s*:build\b')
 _URL_SHA_PAIR_RE = re.compile(
     r'^([ \t]*url\s+")(https://[^"]+)("\s*\n[ \t]*sha256\s+")([0-9a-fA-F]{64})(")',
     re.MULTILINE,
@@ -28,6 +43,18 @@ _URL_SHA_PAIR_RE = re.compile(
 _SEMVER_RE = re.compile(
     r"^[vV]?(\d+(?:\.\d+)*)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$"
 )
+_RUBY_BLOCK_OPEN_RE = re.compile(
+    r"^\s*(?:if|unless|case|while|until|for|def|class|module|begin)\b"
+)
+_RUBY_DO_OPEN_RE = re.compile(r"\bdo(?:\s*\|[^|]*\|)?\s*$")
+_RUBY_END_RE = re.compile(r"^\s*end\b")
+_ARM_TOKEN_RE = re.compile(r"(?<![a-z0-9])(?:aarch64|arm64)(?![a-z0-9])")
+_X64_TOKEN_RE = re.compile(r"(?<![a-z0-9])(?:x86_64|amd64)(?![a-z0-9])")
+_MACOS_TOKEN_RE = re.compile(r"(?<![a-z0-9])(?:apple-darwin|darwin|macos|osx)(?![a-z0-9])")
+_LINUX_TOKEN_RE = re.compile(r"(?<![a-z0-9])linux(?![a-z0-9])")
+
+ALL_PREBUILT_PLATFORMS_TEXT = "macOS (arm64/x86_64), Linux (x86_64/arm64)"
+_SUMS_ASSET_NAMES = frozenset({"SHA256SUMS", "SHA256SUMS.TXT"})
 
 
 @dataclasses.dataclass(frozen=True)
@@ -38,6 +65,18 @@ class FormulaMetadata:
     homepage: str
     repo: str
     artifacts: tuple[tuple[str, str], ...]
+
+
+@dataclasses.dataclass(frozen=True)
+class PlatformBranch:
+    os_name: str
+    arch: str
+    url: str
+    sha256: str
+    url_line_idx: int
+    sha_line_idx: int
+    rust_dep_line_idx: int | None
+    is_source_fallback: bool
 
 
 @dataclasses.dataclass(frozen=True)
@@ -175,14 +214,330 @@ def extract_formula_metadata(path: str, text: str | None = None) -> FormulaMetad
     )
 
 
+def _classify_asset_platform(asset_name: str) -> tuple[tuple[str, str], int] | None:
+    low = asset_name.lower()
+    if not low.endswith(".tar.gz"):
+        return None
+
+    if _MACOS_TOKEN_RE.search(low):
+        os_name = "macos"
+    elif _LINUX_TOKEN_RE.search(low):
+        os_name = "linux"
+    else:
+        return None
+
+    if _ARM_TOKEN_RE.search(low):
+        arch = "arm64"
+    elif _X64_TOKEN_RE.search(low):
+        arch = "x86_64"
+    else:
+        return None
+
+    if os_name == "linux":
+        if "linux-gnu" in low:
+            priority = 0
+        elif "musl" not in low:
+            priority = 1
+        else:
+            priority = 2
+    else:
+        priority = 0 if "apple-darwin" in low else 1
+
+    return (os_name, arch), priority
+
+
+def match_release_platform_assets(
+    release_data: Mapping[str, object],
+) -> dict[tuple[str, str], str]:
+    """Match prebuilt .tar.gz release assets to (os, arch) platform targets."""
+    best: dict[tuple[str, str], tuple[int, str, str]] = {}
+    assets = release_data.get("assets", [])
+    if not isinstance(assets, list):
+        return {}
+
+    for asset in assets:
+        if not isinstance(asset, Mapping):
+            continue
+        name = asset.get("name")
+        dl_url = asset.get("browser_download_url")
+        if not isinstance(name, str) or not isinstance(dl_url, str):
+            continue
+        classified = _classify_asset_platform(name)
+        if classified is None:
+            continue
+        platform, priority = classified
+        candidate = (priority, name, dl_url)
+        current = best.get(platform)
+        if current is None or candidate < current:
+            best[platform] = candidate
+
+    return {platform: entry[2] for platform, entry in best.items()}
+
+
+def parse_formula_platform_branches(text: str) -> list[PlatformBranch]:
+    """Parse (os, arch) url/sha256 branches inside on_macos and on_linux blocks."""
+    lines = text.splitlines(keepends=True)
+    branches: list[PlatformBranch] = []
+
+    current_os: str | None = None
+    os_depth = 0
+    arch_if_depth: int | None = None
+    if_primary_arch: str | None = None
+    current_arch: str | None = None
+    arch_block_depth: int | None = None
+
+    idx = 0
+    while idx < len(lines):
+        raw_line = lines[idx]
+        code = raw_line.rstrip("\r\n")
+        stripped = code.strip()
+
+        if not stripped or stripped.startswith("#"):
+            idx += 1
+            continue
+
+        if current_os is None:
+            if re.match(r"^\s*on_macos\s+do\b", code):
+                current_os = "macos"
+                os_depth = 1
+            elif re.match(r"^\s*on_linux\s+do\b", code):
+                current_os = "linux"
+                os_depth = 1
+            idx += 1
+            continue
+
+        if _RUBY_END_RE.match(code):
+            if arch_block_depth is not None and os_depth == arch_block_depth:
+                current_arch = None
+                arch_block_depth = None
+            if arch_if_depth is not None and os_depth == arch_if_depth:
+                current_arch = None
+                if_primary_arch = None
+                arch_if_depth = None
+            os_depth -= 1
+            if os_depth == 0:
+                current_os = None
+            idx += 1
+            continue
+
+        if re.match(r"^\s*if\s+Hardware::CPU\.arm\?", code):
+            os_depth += 1
+            arch_if_depth = os_depth
+            if_primary_arch = "arm64"
+            current_arch = "arm64"
+            idx += 1
+            continue
+
+        if re.match(r"^\s*if\s+Hardware::CPU\.intel\?", code):
+            os_depth += 1
+            arch_if_depth = os_depth
+            if_primary_arch = "x86_64"
+            current_arch = "x86_64"
+            idx += 1
+            continue
+
+        if arch_if_depth is not None and os_depth == arch_if_depth:
+            if re.match(r"^\s*elsif\s+Hardware::CPU\.arm\?", code):
+                current_arch = "arm64"
+                idx += 1
+                continue
+            if re.match(r"^\s*elsif\s+Hardware::CPU\.intel\?", code):
+                current_arch = "x86_64"
+                idx += 1
+                continue
+            if re.match(r"^\s*else\b", code):
+                if if_primary_arch == "arm64":
+                    current_arch = "x86_64"
+                elif if_primary_arch == "x86_64":
+                    current_arch = "arm64"
+                idx += 1
+                continue
+
+        if re.match(r"^\s*on_arm\s+do\b", code):
+            os_depth += 1
+            arch_block_depth = os_depth
+            current_arch = "arm64"
+            idx += 1
+            continue
+
+        if re.match(r"^\s*on_intel\s+do\b", code):
+            os_depth += 1
+            arch_block_depth = os_depth
+            current_arch = "x86_64"
+            idx += 1
+            continue
+
+        if _RUBY_BLOCK_OPEN_RE.match(code) or _RUBY_DO_OPEN_RE.search(code):
+            os_depth += 1
+            idx += 1
+            continue
+
+        url_m = _URL_LINE_CAPTURE_RE.match(raw_line)
+        if url_m and current_arch is not None and idx + 1 < len(lines):
+            sha_m = _SHA_LINE_CAPTURE_RE.match(lines[idx + 1])
+            if sha_m:
+                url = url_m.group(2)
+                sha = sha_m.group(2).lower()
+                rust_dep_idx: int | None = None
+                scan = idx + 2
+                while scan < len(lines):
+                    scan_code = lines[scan].rstrip("\r\n")
+                    scan_stripped = scan_code.strip()
+                    if not scan_stripped or scan_stripped.startswith("#"):
+                        scan += 1
+                        continue
+                    if (
+                        _RUBY_END_RE.match(scan_code)
+                        or re.match(r"^\s*(?:else|elsif)\b", scan_code)
+                        or _URL_LINE_CAPTURE_RE.match(lines[scan])
+                    ):
+                        break
+                    if _RUST_BUILD_DEP_RE.match(scan_code):
+                        rust_dep_idx = scan
+                        break
+                    scan += 1
+
+                is_fallback = (
+                    "/archive/refs/tags/" in url or rust_dep_idx is not None
+                )
+                branches.append(
+                    PlatformBranch(
+                        os_name=current_os,
+                        arch=current_arch,
+                        url=url,
+                        sha256=sha,
+                        url_line_idx=idx,
+                        sha_line_idx=idx + 1,
+                        rust_dep_line_idx=rust_dep_idx,
+                        is_source_fallback=is_fallback,
+                    )
+                )
+                idx += 2
+                continue
+
+        idx += 1
+
+    return branches
+
+
+def has_source_fallback(text: str) -> bool:
+    """Return True if the formula still uses any source archive or Rust build dependency."""
+    branches = parse_formula_platform_branches(text)
+    if branches:
+        return any(branch.is_source_fallback for branch in branches)
+    return "/archive/refs/tags/" in text or bool(
+        re.search(r'^\s*depends_on\s+"rust"\s*=>\s*:build\b', text, re.MULTILINE)
+    )
+
+
+def plan_updated_urls(
+    text: str,
+    old_version: str,
+    new_version: str,
+    platform_assets: Mapping[tuple[str, str], str] | None = None,
+) -> list[str]:
+    """Return the list of artifact URLs needed after version bump and multi-arch promotion."""
+    old_ver = normalize_version(old_version)
+    new_ver = normalize_version(new_version)
+    assets_map = dict(platform_assets or {})
+    branches = parse_formula_platform_branches(text)
+    if branches:
+        planned: list[str] = []
+        for branch in branches:
+            promoted = assets_map.get((branch.os_name, branch.arch))
+            if branch.is_source_fallback and promoted is not None:
+                planned.append(promoted)
+            else:
+                planned.append(branch.url.replace(f"v{old_ver}", f"v{new_ver}"))
+        return planned
+
+    return [
+        m.group(2).replace(f"v{old_ver}", f"v{new_ver}")
+        for m in _URL_SHA_PAIR_RE.finditer(text)
+    ]
+
+
+def _simplify_install_block(text: str) -> str:
+    """Simplify Cargo.toml fallback branching in def install when no source fallback remains."""
+    lines = text.splitlines(keepends=True)
+    start_idx: int | None = None
+    end_idx: int | None = None
+
+    for idx, line in enumerate(lines):
+        if re.match(r"^[ \t]*def\s+install\b", line):
+            start_idx = idx
+            depth = 1
+            for j in range(idx + 1, len(lines)):
+                code = lines[j].rstrip("\r\n")
+                stripped = code.lstrip()
+                if not stripped or stripped.startswith("#"):
+                    continue
+                if _RUBY_END_RE.match(code):
+                    depth -= 1
+                    if depth == 0:
+                        end_idx = j
+                        break
+                elif _RUBY_BLOCK_OPEN_RE.match(code) or _RUBY_DO_OPEN_RE.search(code):
+                    depth += 1
+            break
+
+    if start_idx is None or end_idx is None:
+        return text
+
+    body_lines = lines[start_idx + 1 : end_idx]
+    non_empty = [
+        (i, ln)
+        for i, ln in enumerate(body_lines)
+        if ln.strip() and not ln.lstrip().startswith("#")
+    ]
+    if not non_empty:
+        return text
+
+    first_idx, first_line = non_empty[0]
+    last_idx, last_line = non_empty[-1]
+    if not re.match(
+        r'^[ \t]*if\s+File\.exist\?\(\s*["\']Cargo\.toml["\']\s*\)\s*$',
+        first_line.rstrip("\r\n"),
+    ):
+        return text
+    if not _RUBY_END_RE.match(last_line.rstrip("\r\n")):
+        return text
+
+    # Locate the matching top-level else inside that if block.
+    else_idx: int | None = None
+    nested = 0
+    for i in range(first_idx + 1, last_idx):
+        code = body_lines[i].rstrip("\r\n")
+        stripped = code.lstrip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if _RUBY_END_RE.match(code):
+            nested -= 1
+        elif nested == 0 and re.match(r"^[ \t]*else\b", code):
+            else_idx = i
+            break
+        elif _RUBY_BLOCK_OPEN_RE.match(code) or _RUBY_DO_OPEN_RE.search(code):
+            nested += 1
+
+    if else_idx is None:
+        return text
+
+    else_body = "".join(body_lines[else_idx + 1 : last_idx])
+    if not else_body.strip():
+        return text
+
+    def_indent_m = re.match(r"^([ \t]*)", lines[start_idx])
+    def_indent = def_indent_m.group(1) if def_indent_m else ""
+    dedented = textwrap.dedent(else_body)
+    reindented = "".join(
+        f"{def_indent}  {ln}" if ln.strip() else ln
+        for ln in dedented.splitlines(keepends=True)
+    )
+    return "".join(lines[: start_idx + 1]) + reindented + "".join(lines[end_idx:])
+
+
 def _replace_version_in_test_block(text: str, old_ver: str, new_ver: str) -> str:
     lines = text.splitlines(keepends=True)
-    open_re = re.compile(
-        r"^\s*(?:if|unless|case|while|until|for|def|class|module|begin)\b"
-    )
-    do_re = re.compile(r"\bdo(?:\s*\|[^|]*\|)?\s*$")
-    end_re = re.compile(r"^\s*end\b")
-
     start_idx: int | None = None
     end_idx: int | None = None
     for idx, line in enumerate(lines):
@@ -194,12 +549,12 @@ def _replace_version_in_test_block(text: str, old_ver: str, new_ver: str) -> str
                 stripped = code.lstrip()
                 if not stripped or stripped.startswith("#"):
                     continue
-                if end_re.match(code):
+                if _RUBY_END_RE.match(code):
                     depth -= 1
                     if depth == 0:
                         end_idx = j
                         break
-                elif open_re.match(code) or do_re.search(code):
+                elif _RUBY_BLOCK_OPEN_RE.match(code) or _RUBY_DO_OPEN_RE.search(code):
                     depth += 1
             break
 
@@ -221,12 +576,14 @@ def render_updated_formula(
     new_version: str,
     sha256_by_url: Mapping[str, str] | None = None,
     sha256_by_asset: Mapping[str, str] | None = None,
+    platform_assets: Mapping[tuple[str, str], str] | None = None,
 ) -> str:
     """Return formula source updated from old_version to new_version with verified digests."""
     old_ver = normalize_version(old_version)
     new_ver = normalize_version(new_version)
     by_url = {k: v.lower() for k, v in (sha256_by_url or {}).items()}
     by_asset = {os.path.basename(k): v.lower() for k, v in (sha256_by_asset or {}).items()}
+    assets_map = dict(platform_assets or {})
 
     ver_m = _VERSION_LINE_RE.search(text)
     if not ver_m or ver_m.group(2) != old_ver:
@@ -238,11 +595,8 @@ def render_updated_formula(
         count=1,
     )
 
-    def _replace_pair(match: re.Match[str]) -> str:
-        prefix, old_url, middle, old_sha, suffix = match.groups()
-        new_url = old_url.replace(f"v{old_ver}", f"v{new_ver}")
+    def _resolve_sha(new_url: str, old_sha: str) -> str:
         asset_name = os.path.basename(urllib.parse.urlparse(new_url).path)
-
         new_sha: str | None = by_url.get(new_url)
         if new_sha is None:
             new_sha = by_asset.get(asset_name)
@@ -253,24 +607,88 @@ def render_updated_formula(
                 raise ValueError(
                     f"Missing SHA-256 digest for updated artifact URL: {new_url}"
                 )
-
         if not _SHA256_RE.fullmatch(new_sha):
             raise ValueError(
                 f"Invalid SHA-256 digest {new_sha!r} for artifact URL: {new_url}"
             )
-        return f"{prefix}{new_url}{middle}{new_sha}{suffix}"
+        return new_sha
 
-    updated, pair_count = _URL_SHA_PAIR_RE.subn(_replace_pair, updated)
-    if pair_count == 0:
-        raise ValueError("Formula contains no (url, sha256) pairs to update")
+    branches = parse_formula_platform_branches(updated)
+    if branches and assets_map:
+        lines = updated.splitlines(keepends=True)
+        drop_indices: set[int] = set()
+        any_fallback_remaining = False
+
+        for branch in branches:
+            promoted_url = assets_map.get((branch.os_name, branch.arch))
+            if branch.is_source_fallback and promoted_url is not None:
+                new_url = promoted_url
+                if branch.rust_dep_line_idx is not None:
+                    drop_indices.add(branch.rust_dep_line_idx)
+            else:
+                new_url = branch.url.replace(f"v{old_ver}", f"v{new_ver}")
+                if branch.is_source_fallback:
+                    any_fallback_remaining = True
+
+            new_sha = _resolve_sha(new_url, branch.sha256)
+
+            url_m = _URL_LINE_CAPTURE_RE.match(lines[branch.url_line_idx])
+            sha_m = _SHA_LINE_CAPTURE_RE.match(lines[branch.sha_line_idx])
+            if not url_m or not sha_m:
+                raise ValueError("Failed to rewrite platform url/sha256 lines")
+
+            lines[branch.url_line_idx] = (
+                f"{url_m.group(1)}{new_url}{url_m.group(3)}{url_m.group(4)}"
+            )
+            lines[branch.sha_line_idx] = (
+                f"{sha_m.group(1)}{new_sha}{sha_m.group(3)}{sha_m.group(4)}"
+            )
+
+        updated = "".join(
+            line for idx, line in enumerate(lines) if idx not in drop_indices
+        )
+        if not any_fallback_remaining:
+            updated = _simplify_install_block(updated)
+    else:
+
+        def _replace_pair(match: re.Match[str]) -> str:
+            prefix, old_url, middle, old_sha, suffix = match.groups()
+            new_url = old_url.replace(f"v{old_ver}", f"v{new_ver}")
+            new_sha = _resolve_sha(new_url, old_sha)
+            return f"{prefix}{new_url}{middle}{new_sha}{suffix}"
+
+        updated, pair_count = _URL_SHA_PAIR_RE.subn(_replace_pair, updated)
+        if pair_count == 0:
+            raise ValueError("Formula contains no (url, sha256) pairs to update")
 
     updated = _replace_version_in_test_block(updated, old_ver, new_ver)
     return updated
 
 
-def render_updated_readme(readme_text: str, formula_name: str, new_version: str) -> str:
-    """Update a formula's version cell in the README.md Formulas table."""
+def render_updated_readme(
+    readme_text: str,
+    formula_name: str,
+    new_version: str,
+    platforms: str | None = None,
+) -> str:
+    """Update a formula's version (and optionally Platforms) cell in README.md."""
     new_ver = normalize_version(new_version)
+    if platforms is not None:
+        row_re = re.compile(
+            rf"^(\|\s*`?{re.escape(formula_name)}`?\s*\|\s*)(`?)([^|`\s]+)(`?)(\s*\|\s*)([^|]+?)(\s*\|.*)$",
+            re.MULTILINE,
+        )
+        updated, count = row_re.subn(
+            lambda m: (
+                f"{m.group(1)}{m.group(2)}{new_ver}{m.group(4)}"
+                f"{m.group(5)}{platforms}{m.group(7)}"
+            ),
+            readme_text,
+            count=1,
+        )
+        if count > 0:
+            return updated
+
     row_re = re.compile(
         rf"^(\|\s*`?{re.escape(formula_name)}`?\s*\|\s*)(`?)([^|`\s]+)(`?)(\s*\|.*)$",
         re.MULTILINE,
@@ -296,18 +714,67 @@ def github_headers(token: str | None = None) -> dict[str, str]:
     return headers
 
 
+def _is_retryable_http_status(code: int) -> bool:
+    return code == 429 or 500 <= code <= 599
+
+
+def _urlopen_with_retry(
+    req: urllib.request.Request,
+    timeout: int,
+    max_retries: int = 3,
+    backoff_base: float = 0.5,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> bytes:
+    attempt = 0
+    while True:
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return resp.read()
+        except urllib.error.HTTPError as exc:
+            if not _is_retryable_http_status(exc.code) or attempt >= max_retries:
+                raise
+            delay = backoff_base * (2**attempt)
+            retry_after = exc.headers.get("Retry-After") if exc.headers else None
+            if retry_after and retry_after.strip().isdigit() and backoff_base > 0:
+                delay = min(max(delay, float(retry_after.strip())), 10.0)
+            exc.close()
+            sleep_fn(delay)
+            attempt += 1
+        except (urllib.error.URLError, TimeoutError, OSError):
+            if attempt >= max_retries:
+                raise
+            sleep_fn(backoff_base * (2**attempt))
+            attempt += 1
+
+
 def fetch_latest_release(
     repo: str,
     token: str | None = None,
     timeout: int = 30,
+    max_retries: int = 3,
+    backoff_base: float = 0.5,
+    sleep_fn: Callable[[float], None] = time.sleep,
 ) -> dict[str, object]:
     url = f"https://api.github.com/repos/{repo}/releases/latest"
     req = urllib.request.Request(url, headers=github_headers(token))
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    payload = _urlopen_with_retry(
+        req,
+        timeout=timeout,
+        max_retries=max_retries,
+        backoff_base=backoff_base,
+        sleep_fn=sleep_fn,
+    )
+    return json.loads(payload.decode("utf-8"))
 
 
-def download_bytes(url: str, token: str | None = None, timeout: int = 60) -> bytes:
+def download_bytes(
+    url: str,
+    token: str | None = None,
+    timeout: int = 60,
+    max_retries: int = 3,
+    backoff_base: float = 0.5,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> bytes:
     headers = {"User-Agent": "homebrew-tap-update-checker"}
     resolved_token = token if token is not None else os.environ.get("GITHUB_TOKEN")
     if resolved_token and urllib.parse.urlparse(url).hostname in {
@@ -317,8 +784,40 @@ def download_bytes(url: str, token: str | None = None, timeout: int = 60) -> byt
     }:
         headers["Authorization"] = f"Bearer {resolved_token}"
     req = urllib.request.Request(url, headers=headers)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return resp.read()
+    return _urlopen_with_retry(
+        req,
+        timeout=timeout,
+        max_retries=max_retries,
+        backoff_base=backoff_base,
+        sleep_fn=sleep_fn,
+    )
+
+
+def _extract_api_asset_digests(release_data: Mapping[str, object]) -> dict[str, str]:
+    digests: dict[str, str] = {}
+    assets = release_data.get("assets", [])
+    if not isinstance(assets, list):
+        return digests
+
+    for asset in assets:
+        if not isinstance(asset, Mapping):
+            continue
+        raw_name = asset.get("name")
+        raw_digest = asset.get("digest")
+        if not isinstance(raw_name, str) or not isinstance(raw_digest, str):
+            continue
+        cleaned_digest = raw_digest.strip()
+        if not cleaned_digest:
+            continue
+        m = _API_DIGEST_RE.fullmatch(cleaned_digest)
+        if not m:
+            raise ValueError(
+                f"Malformed GitHub API digest for asset '{raw_name}': {raw_digest!r}"
+            )
+        asset_name = os.path.basename(raw_name.strip())
+        digests[asset_name] = m.group(1).lower()
+
+    return digests
 
 
 def resolve_release_digests(
@@ -327,9 +826,10 @@ def resolve_release_digests(
     downloader: Callable[[str], bytes] | None = None,
     token: str | None = None,
 ) -> tuple[dict[str, str], dict[str, str]]:
-    """Resolve SHA-256 digests from SHA256SUMS assets and direct archive hashing."""
+    """Resolve and cross-check SHA-256 digests from GitHub API, SHA256SUMS, and downloads."""
     fetch = downloader or (lambda u: download_bytes(u, token=token))
-    sha256_by_asset: dict[str, str] = {}
+    api_digests = _extract_api_asset_digests(release_data)
+    sums_digests: dict[str, str] = {}
     sha256_by_url: dict[str, str] = {}
 
     assets = release_data.get("assets", [])
@@ -339,12 +839,37 @@ def resolve_release_digests(
                 continue
             name = str(asset.get("name", ""))
             dl_url = asset.get("browser_download_url")
-            if isinstance(dl_url, str) and name.upper() in {
-                "SHA256SUMS",
-                "SHA256SUMS.TXT",
-            }:
-                sums_text = fetch(dl_url).decode("utf-8")
-                sha256_by_asset.update(parse_sha256sums(sums_text))
+            if isinstance(dl_url, str) and name.upper() in _SUMS_ASSET_NAMES:
+                sums_bytes = fetch(dl_url)
+                expected_sums_digest = api_digests.get(os.path.basename(name))
+                if expected_sums_digest is not None:
+                    actual_sums_digest = hashlib.sha256(sums_bytes).hexdigest()
+                    if actual_sums_digest != expected_sums_digest:
+                        raise ValueError(
+                            f"SHA-256 mismatch for '{name}': downloaded {actual_sums_digest}, "
+                            f"GitHub API digest is {expected_sums_digest}"
+                        )
+                parsed_sums = parse_sha256sums(sums_bytes.decode("utf-8"))
+                for asset_name, digest in parsed_sums.items():
+                    if asset_name in sums_digests and sums_digests[asset_name] != digest:
+                        raise ValueError(
+                            f"Conflicting SHA256SUMS digests for '{asset_name}'"
+                        )
+                    sums_digests[asset_name] = digest
+
+    for asset_name, sums_sha in sums_digests.items():
+        api_sha = api_digests.get(asset_name)
+        if api_sha is not None and api_sha != sums_sha:
+            raise ValueError(
+                f"SHA-256 mismatch for '{asset_name}': GitHub API digest is {api_sha}, "
+                f"SHA256SUMS has {sums_sha}"
+            )
+
+    sha256_by_asset = {
+        name: digest
+        for name, digest in {**api_digests, **sums_digests}.items()
+        if name.upper() not in _SUMS_ASSET_NAMES
+    }
 
     seen: set[str] = set()
     for url in new_urls:
@@ -358,6 +883,97 @@ def resolve_release_digests(
         sha256_by_url[url] = hashlib.sha256(data).hexdigest()
 
     return sha256_by_url, sha256_by_asset
+
+
+def validate_staged_changes(
+    formula_dir: str,
+    staged_formulas: Mapping[str, str],
+    readme_path: str | None = None,
+    staged_readme: str | None = None,
+) -> None:
+    """Validate all formulas and README as they will appear on disk before committing."""
+    staged_by_abs = {
+        os.path.abspath(path): content for path, content in staged_formulas.items()
+    }
+    with tempfile.TemporaryDirectory(prefix="homebrew-tap-stage-") as tmp_dir:
+        tmp_formula_dir = os.path.join(tmp_dir, "Formula")
+        os.makedirs(tmp_formula_dir)
+
+        existing_paths = sorted(glob.glob(os.path.join(formula_dir, "*.rb")))
+        written_names: set[str] = set()
+        for existing in existing_paths:
+            abs_existing = os.path.abspath(existing)
+            basename = os.path.basename(existing)
+            written_names.add(basename)
+            if abs_existing in staged_by_abs:
+                content = staged_by_abs[abs_existing]
+            else:
+                with open(existing, encoding="utf-8") as fh:
+                    content = fh.read()
+            with open(os.path.join(tmp_formula_dir, basename), "w", encoding="utf-8") as fh:
+                fh.write(content)
+
+        for abs_path, content in staged_by_abs.items():
+            basename = os.path.basename(abs_path)
+            if basename not in written_names:
+                with open(
+                    os.path.join(tmp_formula_dir, basename), "w", encoding="utf-8"
+                ) as fh:
+                    fh.write(content)
+
+        tmp_readme_path: str | None = None
+        if staged_readme is not None:
+            tmp_readme_path = os.path.join(tmp_dir, "README.md")
+            with open(tmp_readme_path, "w", encoding="utf-8") as fh:
+                fh.write(staged_readme)
+        elif readme_path and os.path.isfile(readme_path):
+            tmp_readme_path = os.path.join(tmp_dir, "README.md")
+            with open(readme_path, encoding="utf-8") as src, open(
+                tmp_readme_path, "w", encoding="utf-8"
+            ) as dst:
+                dst.write(src.read())
+
+        validate_formulas.validate_tap(
+            formula_dir=tmp_formula_dir,
+            readme_path=tmp_readme_path,
+            verify_sha=False,
+        )
+
+
+def atomic_write_files(staged_files: Mapping[str, str]) -> None:
+    """Write all staged files via same-directory temp files and os.replace."""
+    prepared: list[tuple[str, str]] = []
+    try:
+        for target_path, content in staged_files.items():
+            abs_target = os.path.abspath(target_path)
+            parent_dir = os.path.dirname(abs_target)
+            base_name = os.path.basename(abs_target)
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=parent_dir,
+                prefix=f".{base_name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as tmp_fh:
+                tmp_path = tmp_fh.name
+                tmp_fh.write(content)
+                tmp_fh.flush()
+                os.fsync(tmp_fh.fileno())
+            if os.path.exists(abs_target):
+                shutil.copymode(abs_target, tmp_path)
+            prepared.append((tmp_path, abs_target))
+
+        while prepared:
+            tmp_path, abs_target = prepared.pop(0)
+            os.replace(tmp_path, abs_target)
+    except Exception:
+        for tmp_path, _ in prepared:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
 
 
 def check_formulas(
@@ -426,7 +1042,7 @@ def main(argv: list[str] | None = None) -> int:
     mode_group.add_argument(
         "--write",
         action="store_true",
-        help="Resolve digests and write updated formula files and README.md to disk.",
+        help="Resolve digests, validate staged edits, and atomically write updates to disk.",
     )
     parser.add_argument(
         "--json",
@@ -464,7 +1080,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         checked = check_formulas(formula_paths)
-    except (urllib.error.URLError, ValueError, KeyError) as exc:
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError, KeyError) as exc:
         print(f"ERROR: failed to check releases: {exc}", file=sys.stderr)
         return 2
 
@@ -507,54 +1123,74 @@ def main(argv: list[str] | None = None) -> int:
                 readme_text = fh.read()
         updated_readme = readme_text
 
+        staged_formulas: dict[str, str] = {}
+        originals: dict[str, str] = {}
+        updated_versions: dict[str, str] = {}
+
         for res, rel in outdated:
             meta = res.formula
             with open(meta.path, encoding="utf-8") as fh:
                 old_text = fh.read()
+            originals[meta.path] = old_text
 
-            new_urls = [
-                url.replace(f"v{meta.version}", f"v{res.latest_version}")
-                for url, _ in meta.artifacts
-            ]
+            had_fallback = has_source_fallback(old_text)
+            platform_assets = match_release_platform_assets(rel)
+            planned_urls = plan_updated_urls(
+                old_text,
+                old_version=meta.version,
+                new_version=res.latest_version,
+                platform_assets=platform_assets,
+            )
             try:
-                by_url, by_asset = resolve_release_digests(new_urls, rel)
+                by_url, by_asset = resolve_release_digests(planned_urls, rel)
                 new_text = render_updated_formula(
                     old_text,
                     old_version=meta.version,
                     new_version=res.latest_version,
                     sha256_by_url=by_url,
                     sha256_by_asset=by_asset,
+                    platform_assets=platform_assets,
                 )
-            except (urllib.error.URLError, ValueError) as exc:
+            except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
                 print(
                     f"ERROR: failed to render update for {meta.name}: {exc}",
                     file=sys.stderr,
                 )
                 return 2
 
+            staged_formulas[meta.path] = new_text
+            updated_versions[meta.path] = res.latest_version
+
+            promoted_to_all_prebuilt = had_fallback and not has_source_fallback(new_text)
             if updated_readme is not None:
                 try:
                     updated_readme = render_updated_readme(
-                        updated_readme, meta.name, res.latest_version
+                        updated_readme,
+                        meta.name,
+                        res.latest_version,
+                        platforms=(
+                            ALL_PREBUILT_PLATFORMS_TEXT
+                            if promoted_to_all_prebuilt
+                            else None
+                        ),
                     )
                 except ValueError:
                     pass
 
-            if args.dry_run:
+        if args.dry_run:
+            for path, new_text in staged_formulas.items():
                 diff = difflib.unified_diff(
-                    old_text.splitlines(keepends=True),
+                    originals[path].splitlines(keepends=True),
                     new_text.splitlines(keepends=True),
-                    fromfile=meta.path,
-                    tofile=meta.path,
+                    fromfile=path,
+                    tofile=path,
                 )
                 sys.stdout.writelines(diff)
-            elif args.write:
-                with open(meta.path, "w", encoding="utf-8") as fh:
-                    fh.write(new_text)
-                print(f"UPDATED    {meta.path} -> {res.latest_version}")
-
-        if readme_text is not None and updated_readme is not None and updated_readme != readme_text:
-            if args.dry_run:
+            if (
+                readme_text is not None
+                and updated_readme is not None
+                and updated_readme != readme_text
+            ):
                 diff = difflib.unified_diff(
                     readme_text.splitlines(keepends=True),
                     updated_readme.splitlines(keepends=True),
@@ -562,9 +1198,38 @@ def main(argv: list[str] | None = None) -> int:
                     tofile=args.readme,
                 )
                 sys.stdout.writelines(diff)
-            elif args.write:
-                with open(args.readme, "w", encoding="utf-8") as fh:
-                    fh.write(updated_readme)
+        elif args.write:
+            try:
+                validate_staged_changes(
+                    formula_dir=args.formula_dir,
+                    staged_formulas=staged_formulas,
+                    readme_path=args.readme if readme_text is not None else None,
+                    staged_readme=updated_readme if readme_text is not None else None,
+                )
+            except AssertionError as exc:
+                print(
+                    f"ERROR: staged validation failed; no files written: {exc}",
+                    file=sys.stderr,
+                )
+                return 2
+
+            files_to_commit: dict[str, str] = dict(staged_formulas)
+            if (
+                readme_text is not None
+                and updated_readme is not None
+                and updated_readme != readme_text
+            ):
+                files_to_commit[args.readme] = updated_readme
+
+            try:
+                atomic_write_files(files_to_commit)
+            except OSError as exc:
+                print(f"ERROR: failed to commit staged updates: {exc}", file=sys.stderr)
+                return 2
+
+            for path in staged_formulas:
+                print(f"UPDATED    {path} -> {updated_versions[path]}")
+            if args.readme in files_to_commit:
                 print(f"UPDATED    {args.readme}")
 
     if args.check and outdated:
