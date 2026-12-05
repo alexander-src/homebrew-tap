@@ -11,10 +11,10 @@ brew install alexander-src/tap/oa
 
 | Formula | Version | Platforms | Description |
 | --- | --- | --- | --- |
-| `oa` | `0.17.0` | Prebuilt macOS (arm64, x86_64) and Linux (arm64, x86_64) | Rust guardrail that stops coding agents from faking benchmarks |
-| `isa-audit` | `0.12.0` | macOS (arm64/x86_64), Linux (x86_64/arm64) | Static x86-64/AArch64/RISC-V ELF64, Mach-O, and PE32+ ISA auditor and CI gate |
-| `bincompat` | `0.10.0` | macOS (arm64/x86_64), Linux (x86_64/arm64) | Static ELF64 scanner for Linux GLIBC/GLIBCXX floors and hardening |
-| `convto` | `0.10.0` | macOS (arm64/x86_64), Linux (x86_64/arm64) | Zero-dependency Rust CLI file converter and size-optimizing shrinker |
+| `oa` | `0.18.0` | Prebuilt macOS (arm64, x86_64) and Linux (arm64, x86_64) | Rust guardrail that stops coding agents from faking benchmarks |
+| `isa-audit` | `0.13.0` | macOS (arm64/x86_64), Linux (x86_64/arm64) | Static x86-64/AArch64/RISC-V ELF64, Mach-O, and PE32+ ISA auditor and CI gate |
+| `bincompat` | `0.11.0` | macOS (arm64/x86_64), Linux (x86_64/arm64) | Static ELF64 scanner for Linux GLIBC/GLIBCXX floors and hardening |
+| `convto` | `0.11.0` | macOS (arm64/x86_64), Linux (x86_64/arm64) | Zero-dependency Rust CLI file converter and size-optimizing shrinker |
 
 ## Verification
 
