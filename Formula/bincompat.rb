@@ -1,26 +1,26 @@
 class Bincompat < Formula
   desc "Zero-dependency safe Rust ELF64 Linux binary portability and hardening CI gate"
   homepage "https://github.com/alexander-src/bincompat"
-  version "0.11.0"
+  version "0.12.0"
   license "MIT"
 
   on_macos do
     if Hardware::CPU.arm?
-      url "https://github.com/alexander-src/bincompat/releases/download/v0.11.0/bincompat-v0.11.0-aarch64-apple-darwin.tar.gz"
-      sha256 "e82bd4af330c8df6da3ca953c4f03e6a147d8b033001781d1b46b62777e6309c"
+      url "https://github.com/alexander-src/bincompat/releases/download/v0.12.0/bincompat-v0.12.0-aarch64-apple-darwin.tar.gz"
+      sha256 "36ce00de812dd297c48c1ec17e70ea7acb146ff2fc5fcf05098eeef1e32d559f"
     else
-      url "https://github.com/alexander-src/bincompat/releases/download/v0.11.0/bincompat-v0.11.0-x86_64-apple-darwin.tar.gz"
-      sha256 "34cf90dc39c6f1a31309a95fbf38a0adac69a5d618f4b770e3b0ea8e0c733bf4"
+      url "https://github.com/alexander-src/bincompat/releases/download/v0.12.0/bincompat-v0.12.0-x86_64-apple-darwin.tar.gz"
+      sha256 "a4a56514a3ab047ea1aa78a0c017ebf23f5b1efae18dc64ecdd8f00f8d6f19df"
     end
   end
 
   on_linux do
     if Hardware::CPU.intel?
-      url "https://github.com/alexander-src/bincompat/releases/download/v0.11.0/bincompat-v0.11.0-x86_64-unknown-linux-gnu.tar.gz"
-      sha256 "bb914246a0e9f76f82b95643110d92add965347a5e800bcbc8ea7c0e0a1ed557"
+      url "https://github.com/alexander-src/bincompat/releases/download/v0.12.0/bincompat-v0.12.0-x86_64-unknown-linux-gnu.tar.gz"
+      sha256 "fc37b66177d02060c3309b1cf0a11c206b1bc371712cd3b96c938a2a3ba3e3cd"
     else
-      url "https://github.com/alexander-src/bincompat/releases/download/v0.11.0/bincompat-v0.11.0-aarch64-unknown-linux-gnu.tar.gz"
-      sha256 "ec14005bc25c8ec209d68582580ee9bfc6de4e8bb958c5b0907b0350c7f749ca"
+      url "https://github.com/alexander-src/bincompat/releases/download/v0.12.0/bincompat-v0.12.0-aarch64-unknown-linux-gnu.tar.gz"
+      sha256 "642d4f9dc282c8d5a0efbf18f0bcc53c57fe6f2a814394e692963367e99855d5"
     end
   end
 
@@ -30,7 +30,7 @@ class Bincompat < Formula
   end
 
   test do
-    assert_match "bincompat 0.11.0", shell_output("#{bin}/bincompat --version")
+    assert_match "bincompat 0.12.0", shell_output("#{bin}/bincompat --version")
     assert_predicate man1/"bincompat.1", :exist?
     assert_match "rhel-8", shell_output("#{bin}/bincompat targets --format json")
   end
