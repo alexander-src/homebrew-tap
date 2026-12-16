@@ -1,26 +1,26 @@
 class IsaAudit < Formula
   desc "Static x86-64/AArch64/RISC-V ELF64, Mach-O, and PE32+ ISA auditor and CI gate"
   homepage "https://github.com/alexander-src/isa-audit"
-  version "0.13.0"
+  version "0.14.0"
   license "MIT"
 
   on_macos do
     if Hardware::CPU.arm?
-      url "https://github.com/alexander-src/isa-audit/releases/download/v0.13.0/isa-audit-v0.13.0-aarch64-apple-darwin.tar.gz"
-      sha256 "5417123a712ad7e3fc9c216f1ffcb9d6362d0ed68169464dc8b03f2b9864e602"
+      url "https://github.com/alexander-src/isa-audit/releases/download/v0.14.0/isa-audit-v0.14.0-aarch64-apple-darwin.tar.gz"
+      sha256 "6357b67736594545b837d0a9dbe69ce3df17b6724da1249471d1b3ef925d55e5"
     else
-      url "https://github.com/alexander-src/isa-audit/releases/download/v0.13.0/isa-audit-v0.13.0-x86_64-apple-darwin.tar.gz"
-      sha256 "f272c15fbdde88fd355cfb2c25c1368f501d023f817522f9b2b5f009bd89ac43"
+      url "https://github.com/alexander-src/isa-audit/releases/download/v0.14.0/isa-audit-v0.14.0-x86_64-apple-darwin.tar.gz"
+      sha256 "c36e92448a686173194a1843db932f7bdf51cf2a1748aa8f315e6c36926e6938"
     end
   end
 
   on_linux do
     if Hardware::CPU.intel?
-      url "https://github.com/alexander-src/isa-audit/releases/download/v0.13.0/isa-audit-v0.13.0-x86_64-unknown-linux-gnu.tar.gz"
-      sha256 "7fee2228f712276ad50f96bc28a3d50b6e93b06a000cf9d7d335731f827c0ca9"
+      url "https://github.com/alexander-src/isa-audit/releases/download/v0.14.0/isa-audit-v0.14.0-x86_64-unknown-linux-gnu.tar.gz"
+      sha256 "e0ecabd9c92c54209745aebe7e97be69a9847bbe3518a910ce1f555f93c7038a"
     else
-      url "https://github.com/alexander-src/isa-audit/releases/download/v0.13.0/isa-audit-v0.13.0-aarch64-unknown-linux-gnu.tar.gz"
-      sha256 "450411e73e08c1c205eda930adcfd0e99caa1a96d1ad8ec604ed7366d114c960"
+      url "https://github.com/alexander-src/isa-audit/releases/download/v0.14.0/isa-audit-v0.14.0-aarch64-unknown-linux-gnu.tar.gz"
+      sha256 "ebe1f1c3fc01d2d38741105e4fbe50862164907acf7aa8a019550ef99c958ff2"
     end
   end
 
@@ -30,7 +30,7 @@ class IsaAudit < Formula
   end
 
   test do
-    assert_match "isa-audit 0.13.0", shell_output("#{bin}/isa-audit --version")
+    assert_match "isa-audit 0.14.0", shell_output("#{bin}/isa-audit --version")
     assert_predicate man1/"isa-audit.1", :exist?
     assert_match "avx-no-fma", shell_output("#{bin}/isa-audit --help")
   end
